@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "mma.cuh"
@@ -166,23 +168,22 @@ void launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Routed MMA needs several columns per expert to amortize grouping and fill its tiles.
     const int  dense_min_cols = w.ne[1] >= w.ne[0] ? 8 : 128;
     const bool small          = ids.data ? x.ne[2] < 16 || rows < 4 * w.ne[2] : cols < dense_min_cols;
-    const bool grid_ok = ids.data ? cols <= 1024 && ids.nb[0] == sizeof(int32_t) && (rows + 7) / 8 + w.ne[2] <= 65535 :
+    const bool grid_ok = ids.data ? cols < 1024 && x.ne[2] < (1 << 22) && ids.nb[0] == sizeof(int32_t) && ggml_cuda_mm_ids_n_tiles(w.ne[2], rows, 8) <= 65535 :
                                     (cols + 7) / 8 <= 65535 && x.ne[2] * x.ne[3] <= 65535;
     if (block && (!turing_mma_available(cc) || !grid_ok || policy == 0 || (small && policy < 0))) {
         block_mv<X><<<((w.ne[1] + 3) / 4) * rows, dim3(32, 4), 0, stream>>>(w, x, s, ids, (float *) dst->data);
         return;
     }
-    const int                                       nt = (rows + 7) / 8 + w.ne[2];
+    const int                                       nt = ggml_cuda_mm_ids_n_tiles(w.ne[2], rows, 8);
     ggml_cuda_pool_alloc<int>                       src(ctx.pool()), sorted(ctx.pool());
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool());
     if (ids.data) {
         src.alloc(rows);
         sorted.alloc(rows);
         tiles.alloc(nt);
-        CUDA_CHECK(cudaMemsetAsync(tiles.get(), 0, nt * sizeof(*tiles.get()), stream));
         ggml_cuda_launch_mm_ids_helper((const int *) ids.data, src.get(), sorted.get(), tiles.get(), w.ne[2], x.ne[2],
-                                       cols, x.ne[1], 8, ids.nb[1] / sizeof(int32_t), x.ne[1], false, stream);
-        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));  // skipped expert IDs
+                                       cols, x.ne[1], 8, ids.nb[1] / sizeof(int32_t), x.ne[1], false,
+                                       dst->data, dst->ne[0], dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), dst->type, stream);
     }
     const dim3 grid((w.ne[1] + 15) / 16, ids.data ? nt : (cols + 7) / 8, ids.data ? 1 : x.ne[2] * x.ne[3]);
     block_mm<X, type><<<grid, 32, 0, stream>>>(w, x, s, (float *) dst->data, sorted.get(), tiles.get(), cols);
@@ -210,7 +211,7 @@ bool ggml_cuda_try_w4a16_sm75(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     if (ids) {
         if (ids->ne[0] >= 1024 || !ggml_is_contiguous(ids) || x->ne[2] >= (1 << 22) ||
-                (ggml_nelements(ids) + 7) / 8 + w->ne[2] > 65535) {
+                ggml_cuda_mm_ids_n_tiles(w->ne[2], ggml_nelements(ids), 8) > 65535) {
             return false;
         }
     } else if (x->ne[2] != 1 || w->ne[2] != 1 || x->ne[1] > 65535 * 8) {

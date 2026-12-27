@@ -272,6 +272,8 @@ static json fit_candidate(common_params params, const std::string & name, bool f
 }
 
 static int fit_json(common_params params, const std::vector<std::string> & base_argv) {
+    // Match the paired target and draft contexts used by llama-server.
+    params.speculative.draft.ctx_paired = true;
     if (params.fit_params_candidates && !params.fit_params) {
         throw std::runtime_error("--fit-candidates conflicts with --fit off");
     }
