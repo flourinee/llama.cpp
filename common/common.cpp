@@ -1265,13 +1265,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const auto status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        params.fit_policy.c_str(), params.fit_params_reserve);
+    if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS && params.fit_policy == "balanced") {
+        throw std::runtime_error("failed to fit the model with the balanced policy");
+    }
+    params.n_gpu_layers = mparams.n_gpu_layers;
+    params.n_ctx = cparams.n_ctx;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

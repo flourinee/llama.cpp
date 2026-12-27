@@ -1792,6 +1792,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     rope_type        (hparams.rope_type),
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
+    moe_cache_t10     (params.moe_cache_t10),
     cvec             (params.cvec),
     loras            (params.loras),
     mctx             (params.mctx),
@@ -1910,7 +1911,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * scale = get_weight_scale(w);
+    ggml_tensor * res = llama_weight_scales::is_block(scale) ? ggml_mul_mat_fp8_block(ctx0, w, cur_mm, scale, nullptr) :
+        ggml_mul_mat_ext(ctx0, w, cur_mm, scale, get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -1986,12 +1989,56 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+    ggml_tensor * weight = w;
+    ggml_tensor * mapped_ids = ids;
+    ggml_tensor * expert_scale = nullptr;
+    const int layer = moe_cache_t10 ? moe_cache_t10->layer_for(w) : -1;
+    const bool block_scale = llama_weight_scales::is_block(w_s);
+    if (layer >= 0) {
+        if (block_scale) {
+            w_s = moe_cache_t10->weight_for(w_s);
+        }
+        if (w->type == GGML_TYPE_NVFP4) {
+            if (w_s && !ggml_is_scalar(w_s)) {
+                w_s = moe_cache_t10->weight_for(w_s);
+            }
+            if (x_s && !ggml_is_scalar(x_s)) {
+                x_s = moe_cache_t10->weight_for(x_s);
+            }
+        } else if ((x_s && !ggml_is_scalar(x_s)) || (!block_scale && ggml_needs_scale(w->type) && w_s && !ggml_is_scalar(w_s))) {
+            throw std::runtime_error("T10 MoE cache cannot remap per-expert quantization scales for this format");
+        } else if (!block_scale && w_s && !ggml_is_scalar(w_s)) {
+            // Scale by the original expert ID, before the T10 cache maps IDs to slots.
+            auto * scales = ggml_reshape_2d(ctx0, w_s, ggml_nelements(w_s) / w->ne[2], w->ne[2]);
+            expert_scale = ggml_get_rows(ctx0, scales, ids);
+            w_s = nullptr;
+        }
+        auto & mapped = moe_cache_ids[{ids, layer}];
+        if (!mapped) {
+            mapped = ggml_dup(ctx0, ids);
+            ggml_format_name(mapped, "moe_cache_ids-%d", layer);
+            ggml_backend_sched_set_tensor_backend(sched, mapped, moe_cache_t10->backend_for(layer));
+        }
+        mapped_ids = mapped;
+        weight = moe_cache_t10->weight_for(w);
+    }
+    if (slots) {
+        mapped_ids = slots;
+        if (cached) {
+            weight = moe_cache->get_experts(w);
+            w_s = w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
+            x_s = x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT) : nullptr;
+        }
+    }
+    ggml_tensor * res = block_scale ? ggml_mul_mat_fp8_block(ctx0, weight, cur_mm, w_s, mapped_ids) :
+        ggml_mul_mat_id_ext(ctx0, weight, cur_mm, mapped_ids, w_s, x_s);
+    if (layer >= 0) {
+        auto backend = moe_cache_t10->backend_for(layer);
+        if (!ggml_backend_supports_op(backend, res)) {
+            throw std::runtime_error("MoE cache matrix multiplication is unsupported on its CUDA device");
+        }
+        ggml_backend_sched_set_tensor_backend(sched, res, backend);
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -1999,11 +2046,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
+    if (expert_scale) {
+        res = ggml_mul(ctx0, res, expert_scale);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
+        }
+
+        if (moe_cache_t10 && !moe_cache_t10->empty()) {
+            throw std::runtime_error("MoE expert LoRA adapters are not supported with the expert cache");
         }
 
         const float alpha = lora.first->alpha;
@@ -2885,6 +2939,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
+        if (tok_embd->type == GGML_TYPE_NVFP4) {
+            if (auto * scale = get_weight_scale(tok_embd)) {
+                cur = ggml_mul(ctx0, cur, scale);
+            }
+        }
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {

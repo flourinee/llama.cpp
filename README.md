@@ -1,5 +1,7 @@
 # llama.cpp
 
+This is the Windows SM75 maintenance branch. See [T10 build, verification and rollback](docs/development/t10-sm75.md) for the tested configuration and limitations.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

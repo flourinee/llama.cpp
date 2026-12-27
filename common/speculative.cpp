@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1119,6 +1120,20 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // the hidden state the draft was trained on: the layer input (default) or the attention input
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+                std::strcmp(tap, "layer_input") != 0) {
+                if (std::strcmp(tap, "attn_input") != 0) {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                }
+            }
+        }
+
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");
@@ -1629,6 +1644,8 @@ public:
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+    std::vector<int32_t> draft_lengths;
+    std::vector<bool> lookup_extend;
     int32_t selector_top_k = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
@@ -1639,6 +1656,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        draft_lengths.assign(n_seq, 0);
+        lookup_extend.assign(n_seq, false);
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -1649,12 +1668,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+        if (this->params.lookup) {
+            this->n_max = params.draft.n_max;
+            LOG_INF("%s: lookup enabled, neural draft limit=%d, verify draft limit=%d\n", __func__, this->params.n_max, this->n_max);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            draft_lengths[seq_id] = 0;
+            lookup_extend[seq_id] = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1715,7 +1740,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
+            const bool sample = params.probabilistic && dp.result_q && !params.lookup;
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -1779,12 +1804,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
+            if (params.lookup) {
+                const int32_t limit = dp.n_max >= 0 ? std::min(n_max, dp.n_max) : n_max;
+                if (dp.prompt) {
+                    common_ngram_simple_fuse(*dp.prompt, dp.id_last, result, limit, lookup_extend[seq_id]);
+                }
+                if ((int32_t) result.size() > limit) {
+                    result.resize(limit);
+                }
+            }
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
                 if (sample) {
                     dp.result_q->clear();
                 }
             }
+            draft_lengths[seq_id] = (int32_t) result.size();
+            if (params.lookup) {
+                LOG_DBG("%s: lookup seq=%d, extend=%d, draft=%zu\n", __func__, seq_id, (int) lookup_extend[seq_id], result.size());
+                lookup_extend[seq_id] = false;
+            }
+            continue;
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (params.lookup) {
+            lookup_extend[seq_id] = !is_other && n_accepted > 0 &&
+                    n_accepted == draft_lengths[seq_id] && n_accepted >= params.n_max;
         }
     }
 };
@@ -3318,6 +3365,17 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    if (params.draft.lookup) {
+        if ((std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == params.types.end() &&
+                    std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) == params.types.end()) ||
+                params.draft.ctx_dft == nullptr || llama_model_dflash_selector_top_k(llama_get_model(params.draft.ctx_dft)) <= 0) {
+            throw std::invalid_argument("--spec-draft-lookup requires a DFlash2 draft model and draft-dflash speculation");
+        }
+        if (params.draft.n_max <= 0 || params.draft.n_max > UINT16_MAX) {
+            throw std::invalid_argument("--spec-draft-lookup requires --spec-draft-n-max in [1, 65535]");
+        }
+    }
+
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {

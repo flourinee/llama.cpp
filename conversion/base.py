@@ -176,6 +176,7 @@ class ModelBase:
         self.hparams = ModelBase.load_hparams(self.dir_model, self.is_mistral_format) if hparams is None else hparams
         # source tensor name to filtered tensor name mapping.
         self._source_tensor_names: dict[str, str | None] = {}
+        self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self.model_tensors = self.index_tensors(remote_hf_model_id=remote_hf_model_id)
         self.metadata_override = metadata_override
         self.model_name = model_name
@@ -186,7 +187,6 @@ class ModelBase:
         self._nvfp4_layer_algo: dict[str, str | None] = {} # per-layer quant_algo, keyed by HF module path
         self._prec_a4: dict[str, bool] = {} # gguf tensor name -> can use 4-bit (A4) activations
         self._fp8_as_q8 = fp8_as_q8
-        self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
 
@@ -292,6 +292,9 @@ class ModelBase:
                 assert model_part is not None
 
                 for name in model_part.keys():
+                    if self._preserve_fp8 and self.model_arch == gguf.MODEL_ARCH.QWEN4EXP and is_safetensors:
+                        if name in tensor_names_from_parts or (name in weight_map and weight_map[name] != part_name):
+                            raise ValueError(f"Duplicate or incorrectly indexed tensor {name!r} in {part_name!r}")
                     tensor_names_from_parts.add(name)
                     if is_safetensors:
                         data: gguf.utility.LocalTensor = model_part[name]
@@ -1371,7 +1374,7 @@ class ModelBase:
         n_blocks = scale.shape[1]
 
         # Unpack ModelOpt nibble-packed weights
-        w = weight.reshape(out_features, n_blocks, 8)
+        w = weight.view(torch.uint8).reshape(out_features, n_blocks, 8)
         vals = torch.stack([w & 0x0F, w >> 4], dim=-1).reshape(out_features, n_blocks, 16)
 
         # Preserve original E4M3 scale bits as UE4M3 (strip sign bit)
@@ -1398,7 +1401,7 @@ class ModelBase:
 
     def _generate_nvfp4_tensors(self):
         # Per-layer expert merging to avoid holding all experts in memory
-        expert_blocks: dict[tuple[int, str], list[tuple[int, np.ndarray]]] = {}
+        expert_blocks: dict[tuple[int, str], list[tuple[int, Callable[[], Tensor], Callable[[], Tensor]]]] = {}
         expert_scales: dict[tuple[int, str], list[tuple[int, float]]] = {}
         expert_input_scales: dict[tuple[int, str], list[tuple[int, float]]] = {}
         expert_shapes: dict[tuple[int, str], list[int]] = {}
@@ -1427,8 +1430,6 @@ class ModelBase:
 
             if scale2_name not in self.model_tensors:
                 raise ValueError(f"Cannot convert NVFP4 weight {name!r}: source weight scale is missing ({scale2_name!r})")
-            weight = LazyTorchTensor.to_eager(weight)
-            scale = LazyTorchTensor.to_eager(scale)
             scale2 = LazyTorchTensor.to_eager(self.model_tensors[scale2_name]())
             input_scale = LazyTorchTensor.to_eager(self.model_tensors.get(input_scale_name, lambda: torch.tensor(1.0))())
 
@@ -1448,7 +1449,13 @@ class ModelBase:
                 bid = int(bid_m.group(1)) if bid_m else 0
                 key = (bid, proj_type)
 
-                raw, shape = self._nvfp4_pack(weight, scale)
+                shape = [weight.shape[0], weight.shape[1] * 2]
+                if shape[1] % 64 or scale.ndim != 2 or weight.dtype not in (torch.uint8, torch.int8) or scale.dtype not in (torch.float8_e4m3fn, torch.uint8):
+                    raise ValueError(f"Invalid NVFP4 expert layout for {name!r}")
+                if scale2.numel() != 1 or input_scale.numel() != 1:
+                    raise ValueError(f"Expected scalar NVFP4 expert scales for {name!r}")
+                if not all(0 < float(s.item()) < float("inf") for s in (scale2, input_scale)):
+                    raise ValueError(f"Invalid NVFP4 expert scale for {name!r}")
 
                 if key not in expert_blocks:
                     expert_blocks[key] = []
@@ -1456,17 +1463,17 @@ class ModelBase:
                     expert_input_scales[key] = []
                     expert_shapes[key] = shape
                     expert_names[key] = name
-                expert_blocks[key].append((expert_id, raw.copy()))
-                # Collect per-expert scale2 (scalar per expert)
-                expert_scales[key].append((expert_id, float(scale2.float().sum())))
-                # Collect per-expert input_scale (scalar per expert)
-                expert_input_scales[key].append((expert_id, float(input_scale.float().sum())))
+                if expert_shapes[key] != shape:
+                    raise ValueError(f"Inconsistent NVFP4 expert shape for {name!r}")
+                expert_blocks[key].append((expert_id, self.model_tensors[name], self.model_tensors[scale_name]))
+                expert_scales[key].append((expert_id, float(scale2.item())))
+                expert_input_scales[key].append((expert_id, float(input_scale.item())))
 
                 # Flush when all experts for this (layer, proj) are collected
                 if n_experts > 0 and len(expert_blocks[key]) >= n_experts:
                     self._flush_nvfp4_experts(key, expert_blocks, expert_scales, expert_input_scales, expert_shapes, expert_names, bid, proj_type)
             else:
-                self._repack_nvfp4(name, weight, scale, scale2, input_scale)
+                self._repack_nvfp4(name, LazyTorchTensor.to_eager(weight), LazyTorchTensor.to_eager(scale), scale2, input_scale)
 
         # Flush any remaining experts (fallback if n_experts was unknown)
         for bid, proj_type in list(expert_blocks.keys()):
@@ -1488,9 +1495,28 @@ class ModelBase:
         shape = expert_shapes.pop(key)
 
         experts.sort(key=lambda x: x[0])
-        merged = np.stack([e[1] for e in experts], axis=0)
         merged_name = f"model.layers.{bid}.mlp.experts.{proj_type}.weight"
         new_name = self.map_tensor_name(merged_name)
+        count = self.find_hparam(["num_local_experts", "num_experts", "n_routed_experts"], optional=True) or len(experts)
+        if len(experts) != count or any(i != entry[0] for i, entry in enumerate(experts)):
+            raise ValueError(f"Incomplete or invalid NVFP4 expert IDs for {merged_name!r}")
+
+        # Keep only the current projection resident while writing large MoE checkpoints.
+        byte_shape = (count, shape[0], shape[1] // 64 * 36)
+
+        def load(entries):
+            data = np.empty(byte_shape, dtype=np.uint8)
+            for i, weight_fn, scale_fn in entries:
+                scale = LazyTorchTensor.to_eager(scale_fn())
+                if np.any(scale.view(torch.uint8).numpy() >= 0x7f):
+                    raise ValueError(f"Invalid NVFP4 block scale for {merged_name!r}, expert {i}")
+                data[i], _ = ModelBase._nvfp4_pack(LazyTorchTensor.to_eager(weight_fn()), scale)
+            return data
+
+        merged = gguf.LazyNumpyTensor(
+            meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, byte_shape),
+            args=(experts,), func=load,
+        ) if self.lazy else load(experts)
         logger.info(f"Repacked {new_name} with shape [{len(experts)}, {shape[0]}, {shape[1]}] and quantization NVFP4")
         self.gguf_writer.add_tensor(new_name, merged, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
         self._tag_prec_a4(expert_names.pop(key), new_name)
@@ -1745,7 +1771,8 @@ class ModelBase:
                 # Keep in sync with needs_scale in ggml.c.
                 if tensor.dtype in (gguf.GGMLQuantizationType.F8_E4M3, gguf.GGMLQuantizationType.NVFP4):
                     scale_name = name.removesuffix(".weight") + ".scale"
-                    if scale_name not in tensor_names:
+                    block_scale = name.removesuffix(".weight") + ".block_scale"
+                    if scale_name not in tensor_names and not (tensor.dtype == gguf.GGMLQuantizationType.F8_E4M3 and block_scale in tensor_names):
                         raise ValueError(f"Cannot export {name!r} as {tensor.dtype.name}: required scale tensor {scale_name!r} is missing (implicit unit scales are not supported)")
 
     def set_type(self):
@@ -2170,8 +2197,22 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        except ValueError as exc:
+            if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
+                raise
+            tokenizer_config = self.dir_model / "tokenizer_config.json"
+            if not tokenizer_config.is_file() or not (self.dir_model / "tokenizer.json").is_file():
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {self.dir_model}") from exc
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
+            # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size

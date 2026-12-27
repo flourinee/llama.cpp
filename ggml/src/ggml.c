@@ -1118,9 +1118,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "MUL_MAT_FP8_BLOCK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "mul_mat_fp8_block(w,x,s,ids)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3486,6 +3488,28 @@ struct ggml_tensor * ggml_mul_mat_id(
     }
 
     return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
+}
+
+struct ggml_tensor * ggml_mul_mat_fp8_block(
+        struct ggml_context * ctx, struct ggml_tensor * w, struct ggml_tensor * x,
+        struct ggml_tensor * scales, struct ggml_tensor * ids) {
+    GGML_ASSERT(w->type == GGML_TYPE_F8_E4M3 && scales->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16 || x->type == GGML_TYPE_BF16);
+    GGML_ASSERT(scales->ne[0] == (w->ne[0]+127)/128 && scales->ne[1] == (w->ne[1]+127)/128);
+    GGML_ASSERT(scales->ne[2] == w->ne[2] && scales->ne[3] == w->ne[3] && w->ne[0] == x->ne[0]);
+    if (ids) {
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_matrix(ids));
+        GGML_ASSERT(x->ne[3] == 1 && w->ne[3] == 1 && ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    } else {
+        GGML_ASSERT(ggml_can_mul_mat(w, x));
+    }
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[1], ids ? ids->ne[0] : x->ne[1], x->ne[2], x->ne[3]);
+    result->op = GGML_OP_MUL_MAT_FP8_BLOCK;
+    result->src[0] = w;
+    result->src[1] = x;
+    result->src[2] = scales;
+    result->src[3] = ids;
+    return result;
 }
 
 struct ggml_tensor * ggml_mul_mat_id_ext(

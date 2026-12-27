@@ -2772,13 +2772,22 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_RMS_NORM_BACK:
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
+        case GGML_OP_MUL_MAT_FP8_BLOCK:
+            ggml_cuda_mul_mat_fp8_block(ctx, dst);
+            break;
         case GGML_OP_MUL_MAT: {
+                if (ggml_cuda_try_w4a16_sm75(ctx, dst)) {
+                    break;
+                }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
         case GGML_OP_MUL_MAT_ID: {
+                if (ggml_cuda_try_w4a16_sm75(ctx, dst)) {
+                    break;
+                }
                 const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
@@ -3934,11 +3943,7 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     *total /= share_count;
 }
 
-bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
-    if (!ggml_cuda_register_host_enabled()) {
-        return false;
-    }
-
+static bool ggml_backend_cuda_register_host_buffer_explicit(void * buffer, size_t size) {
 #if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
     cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
     if (err != cudaSuccess) {
@@ -3957,11 +3962,7 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
 }
 
-void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
-    if (!ggml_cuda_register_host_enabled()) {
-        return;
-    }
-
+static void ggml_backend_cuda_unregister_host_buffer_explicit(void * buffer) {
     cudaError_t err = cudaHostUnregister(buffer);
     if (err != cudaSuccess) {
         // clear the error
@@ -3969,6 +3970,15 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
+    return ggml_cuda_register_host_enabled() && ggml_backend_cuda_register_host_buffer_explicit(buffer, size);
+}
+
+void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
+    if (ggml_cuda_register_host_enabled()) {
+        ggml_backend_cuda_unregister_host_buffer_explicit(buffer);
+    }
+}
 
 // backend device
 
@@ -4221,6 +4231,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 default:
                     return false;
             }
+        case GGML_OP_MUL_MAT_FP8_BLOCK:
+            return true;
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -4300,6 +4312,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GET_ROWS:
             {
                 switch (op->src[0]->type) {
+                    case GGML_TYPE_NVFP4:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
                     case GGML_TYPE_BF16:
@@ -4343,7 +4356,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
-                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL ||
+                               op->type == GGML_TYPE_NVFP4) &&
                                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
                            ) || (
                                op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
@@ -4408,6 +4422,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_NVFP4) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_NVFP4 && src1_type == GGML_TYPE_F32) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
@@ -4872,6 +4892,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_register_host_buffer_explicit") == 0) {
+        return (void *)ggml_backend_cuda_register_host_buffer_explicit;
+    }
+    if (strcmp(name, "ggml_backend_unregister_host_buffer_explicit") == 0) {
+        return (void *)ggml_backend_cuda_unregister_host_buffer_explicit;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

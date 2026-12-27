@@ -19,6 +19,7 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+class llama_moe_cache_t10;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
@@ -885,6 +886,7 @@ struct llm_graph_params {
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
+    llama_moe_cache_t10 * moe_cache_t10 = nullptr;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
@@ -1162,6 +1164,8 @@ struct llm_graph_context {
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+    llama_moe_cache_t10 * moe_cache_t10;
+    mutable std::map<std::pair<ggml_tensor *, int>, ggml_tensor *> moe_cache_ids;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;

@@ -267,6 +267,24 @@ static std::string clean_file_name(const std::string & fname) {
     return clean_fname;
 }
 
+static void set_moe_cache_option(common_params & params, const std::string & name, int64_t value) {
+    const std::string key = "llama.cpp.moe_cache." + name;
+    llama_model_kv_override option = {};
+    if (key.size() >= sizeof(option.key)) {
+        throw std::invalid_argument("MoE cache option is too long");
+    }
+    std::copy(key.begin(), key.end(), option.key);
+    option.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+    option.val_i64 = value;
+    for (auto & old : params.kv_overrides) {
+        if (key == old.key) {
+            old = option;
+            return;
+        }
+    }
+    params.kv_overrides.push_back(option);
+}
+
 struct handle_model_result {
     bool found_mmproj = false;
     common_params_model mmproj;
@@ -287,6 +305,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
     GGML_TYPE_IQ4_NL,
+    GGML_TYPE_NVFP4,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
 };
@@ -903,6 +922,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+    if (params.fit_policy == "balanced" && !params.fit_params) {
+        throw std::invalid_argument("--fit-policy balanced conflicts with --fit off");
+    }
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -2744,6 +2767,70 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
     add_opt(common_arg(
+        {"--moe-cache"}, "CUDA0=MiB,CUDA1=MiB,...",
+        "GPU expert cache budgets by device name; 0 keeps that device's experts resident",
+        [](common_params & params, const std::string & value) {
+            if (value.empty() || value.front() == ',' || value.back() == ',' || value.find(",,") != std::string::npos) {
+                throw std::invalid_argument("expected non-empty CUDA device budgets");
+            }
+            for (const auto & entry : string_split<std::string>(value, ',')) {
+                const auto eq = entry.find('=');
+                if (eq == std::string::npos) {
+                    throw std::invalid_argument("expected CUDA device=MiB");
+                }
+                const auto dev = entry.substr(0, eq);
+                const auto size = entry.substr(eq + 1);
+                if (dev.compare(0, 4, "CUDA") != 0 || dev.size() == 4 || dev.find_first_not_of("0123456789", 4) != std::string::npos || size.empty() || size.find_first_not_of("0123456789") != std::string::npos) {
+                    throw std::invalid_argument("expected CUDA device and non-negative integer MiB");
+                }
+                const auto mib = std::stoll(size);
+                if (uint64_t(mib) > SIZE_MAX / (1024 * 1024)) {
+                    throw std::invalid_argument("MoE cache budget is too large");
+                }
+                set_moe_cache_option(params, dev, mib);
+            }
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE"));
+    add_opt(common_arg(
+        {"--moe-cache-policy"}, "{lru,none}",
+        "expert cache reuse policy; none measures demand transfers with the same GPU compute path",
+        [](common_params & params, const std::string & value) {
+            if (value != "lru" && value != "none") {
+                throw std::invalid_argument("MoE cache policy must be lru or none");
+            }
+            set_moe_cache_option(params, "reuse", value == "lru");
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-cache-pin-mib"}, "N",
+        "maximum directly registered expert memory per device in MiB (default: 1024; 0 uses pinned staging only)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("MoE pin budget must be a non-negative integer");
+            }
+            const auto mib = std::stoll(value);
+            if (uint64_t(mib) > SIZE_MAX / (1024 * 1024)) {
+                throw std::invalid_argument("MoE pin budget is too large");
+            }
+            set_moe_cache_option(params, "pin_mib", mib);
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-prefill"}, "{demand,double}",
+        "expert prefill transfer policy (default: demand)",
+        [](common_params & params, const std::string & value) {
+            if (value != "demand" && value != "double") {
+                throw std::invalid_argument("MoE prefill must be demand or double");
+            }
+            set_moe_cache_option(params, "prefill_double", value == "double");
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-cache-trace"},
+        "log expert routes for offline cache replay; use separately from timing runs",
+        [](common_params & params) { set_moe_cache_option(params, "trace", 1); }
+    ));
+    add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
         "keep all Mixture of Experts (MoE) weights in the CPU",
         [](common_params & params) {
@@ -2886,6 +2973,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_FIT"));
+    add_opt(common_arg(
+        { "--fit-policy" }, "{legacy,balanced}",
+        "memory fitting policy (balanced requires two or three CUDA devices and layer split)",
+        [](common_params & params, const std::string & value) {
+            if (value != "legacy" && value != "balanced") {
+                throw std::invalid_argument("expected legacy or balanced");
+            }
+            params.fit_policy = value;
+        }
+    ).set_env("LLAMA_ARG_FIT_POLICY"));
+    add_opt(common_arg(
+        { "--fit-json" }, "write versioned memory estimates and fitted arguments as JSON",
+        [](common_params & params) { params.fit_params_json = true; }
+    ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        { "--fit-candidates" }, "generate balanced device orders and baseline candidates as JSON",
+        [](common_params & params) { params.fit_params_candidates = true; params.fit_params_json = true; }
+    ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        { "--fit-transfer" }, "measure device copies through ggml and include results in JSON",
+        [](common_params & params) { params.fit_params_transfer = true; params.fit_params_json = true; }
+    ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         { "-fitp", "--fit-print" }, "[on|off]",
         string_format("print the estimated required memory ('on' or 'off', default: '%s')", params.fit_params_print ? "on" : "off"),
@@ -4236,6 +4345,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_min = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-lookup"},
+        {"--no-spec-draft-lookup"},
+        "fuse token history matches into DFlash2 drafts; --spec-draft-n-max also limits lookup extension (default: disabled)",
+        [](common_params & params, bool value) {
+            params.speculative.draft.lookup = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LOOKUP"));
     add_opt(common_arg(
         {"--spec-draft-n-ubatch"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),

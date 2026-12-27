@@ -350,6 +350,7 @@ struct common_params_speculative_draft {
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+    bool lookup = false; // fuse token history matches into DFlash2 drafts
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
@@ -504,6 +505,11 @@ struct common_params {
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_params_print   = false; // print the estimated required memory to run the model
+    std::string fit_policy = "legacy";
+    bool fit_params_json = false;
+    bool fit_params_candidates = false;
+    bool fit_params_transfer = false;
+    std::map<ggml_backend_dev_t, size_t> fit_params_reserve;
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
 
     // margin per device in bytes for fitting parameters to free memory:

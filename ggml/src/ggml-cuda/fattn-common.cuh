@@ -928,6 +928,35 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, use_swizzle, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        static_assert(warp_size == 32 && I % nwarps == 0, "bad Q8 KV tile");
+#pragma unroll 1
+        for (int i0 = 0; i0 < I; i0 += nwarps) {
+            const int i = i0 + threadIdx.y;
+#pragma unroll
+            for (int k0 = 0; k0 < D2; k0 += warp_size) {
+                const int k = k0 + threadIdx.x;
+                if (k >= D2) {
+                    continue;
+                }
+                half2 value = make_half2(0.0f, 0.0f);
+                if (!oob_check || i < i_sup) {
+                    const int64_t row = KV_indirection && indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                    const block_q8_0 & block = KV[row*stride_KV + k/(QK8_0/2)];
+                    const char2 qs = ((const char2 *) block.qs)[k % (QK8_0/2)];
+                    value = __hmul2(make_half2(qs.x, qs.y), __half2half2(block.d));
+                }
+                half2 * dst = use_swizzle ? ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k, i) : tile_KV + i*stride_tile + k;
+                *dst = value;
+            }
+        }
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -941,9 +970,46 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
     }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_nvfp4(const void * vx, void * dst, const int64_t i0) {
+    static_assert(ne == 4, "NVFP4 attention reads four values per lane");
+    const block_nvfp4 & block = ((const block_nvfp4 *) vx)[i0 / QK_NVFP4];
+    const int sub = (i0 % QK_NVFP4) / QK_NVFP4_SUB;
+    const float d = ggml_cuda_ue4m3_to_fp32(block.d[sub]);
+    const int shift = (i0 & 8) ? 4 : 0;
+#pragma unroll
+    for (int i = 0; i < ne; ++i) {
+        const int q = block.qs[8 * sub + (i0 & 7) + i] >> shift;
+        ((T *) dst)[i] = ggml_cuda_cast<T>(d * kvalues_mxfp4[q & 15]);
+    }
+}
+
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
+        const char * K, const void * Q, const int *, const void *) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int offset = 0; offset < D; offset += 4 * nthreads) {
+        float k[4];
+        dequantize_V_nvfp4<float, 4>(K, k, offset + 4 * (threadIdx.x % nthreads));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const float q = __half2float(((const half *) Q)[offset / nthreads + i]);
+#else
+            const float q = ((const float *) Q)[offset / nthreads + i];
+#endif
+            sum = fmaf(q, k[i], sum);
+        }
+    }
+    return sum;
 }
 
 template <ggml_type type_K, int D, int nthreads>
@@ -962,6 +1028,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_NVFP4) {
+        return vec_dot_fattn_vec_KQ_nvfp4<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
     } else {
@@ -986,6 +1054,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_q8_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_BF16) {
         return dequantize_V_bf16<float, ne>;
+    } else if constexpr (type_V == GGML_TYPE_NVFP4) {
+        return dequantize_V_nvfp4<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
     } else {

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "llama-ext.h"
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -77,3 +80,36 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+struct llama_moe_cache_config {
+    std::map<std::string, size_t> device_bytes;
+    bool prefill_double = false;
+    bool trace = false;
+    bool reuse = true;
+    size_t pin_bytes = 1024 * 1024 * 1024;
+
+    explicit llama_moe_cache_config(const llama_model_kv_override * overrides = nullptr);
+    size_t budget(ggml_backend_dev_t device) const;
+};
+
+class llama_moe_cache_t10 {
+public:
+    llama_moe_cache_t10(const llama_model & model, const std::vector<ggml_backend_ptr> & backends);
+    ~llama_moe_cache_t10();
+
+    int layer_for(const ggml_tensor * weight) const;
+    ggml_tensor * weight_for(const ggml_tensor * weight) const;
+    ggml_backend_t backend_for(int layer) const;
+    bool evaluate(ggml_tensor * tensor, bool ask);
+    bool owns(const ggml_tensor * tensor) const;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    std::vector<llama_moe_cache_stats> stats() const;
+    void print_stats() const;
+    bool empty() const;
+    void validate_graph(ggml_cgraph * graph, ggml_backend_sched_t sched) const;
+    void invalidate();
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

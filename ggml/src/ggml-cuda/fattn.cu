@@ -520,6 +520,13 @@ typedef void (* fattn_vec_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor *
 static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, const ggml_type type_K_in, const ggml_type type_V_in) {
     const ggml_type type_K = type_K_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_K_in;
     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
+    if (type_K == GGML_TYPE_NVFP4 && type_V == GGML_TYPE_NVFP4) {
+        switch (head_size) {
+            case  64: return ggml_cuda_flash_attn_ext_vec_case< 64, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>;
+            case 128: return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>;
+            case 256: return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>;
+        }
+    }
     FATTN_VEC_CASES_ALL_D(F16,  F16)
     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
     FATTN_VEC_CASES_ALL_D(Q4_1, F16)
@@ -621,6 +628,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_MMA_Q8  = 500,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -634,6 +642,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:
@@ -784,6 +793,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool q8_mma = [] {
+        const char * value = getenv("GGML_CUDA_FA_Q8_MMA");
+        return value && atoi(value) != 0;
+    }();
+    if (q8_mma && cc == GGML_CUDA_CC_TURING && turing_mma_available(cc) &&
+            Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 &&
+            Q->ne[1] > 1 && Q->ne[1] <= 256 && gqa_ratio == 6 && gqa_opt_applies &&
+            K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+            K->nb[1] % sizeof(block_q8_0) == 0 && K->nb[2] % sizeof(block_q8_0) == 0 && K->nb[3] % sizeof(block_q8_0) == 0 &&
+            V->nb[1] % sizeof(block_q8_0) == 0 && V->nb[2] % sizeof(block_q8_0) == 0 && V->nb[3] % sizeof(block_q8_0) == 0) {
+        return BEST_FATTN_KERNEL_MMA_Q8;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -910,6 +934,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
         case BEST_FATTN_KERNEL_NONE:
+        case BEST_FATTN_KERNEL_MMA_Q8:
             break;
     }
 
@@ -932,6 +957,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_MMA_Q8:
+            ggml_cuda_flash_attn_ext_mma_q8(ctx, dst);
             break;
     }
 }

@@ -212,9 +212,10 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    cparams.embeddings_layer_inp_dev = false;
-    cparams.embeddings_nextn_dev     = false;
-    cparams.ctx_state_src            = nullptr;
+    cparams.embeddings_layer_inp_dev  = false;
+    cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_nextn_dev      = false;
+    cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -489,6 +490,16 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
+        if (!model.moe_cache_config.device_bytes.empty() || model.moe_cache_config.trace) {
+            if (cparams.moe_cache_size > 0) {
+                throw std::runtime_error("--moe-cache-mib cannot be combined with --moe-cache or --moe-cache-trace");
+            }
+            if (!model.hparams.n_expert || (!model.moe_cache_config.device_bytes.empty() && !cparams.op_offload)) {
+                throw std::runtime_error("MoE cache requires a MoE model and GPU operation offload");
+            }
+            moe_cache_t10.reset(new llama_moe_cache_t10(model, backends));
+        }
+
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
@@ -565,6 +576,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
+            model.moe_cache_config.device_bytes.empty() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
@@ -1452,6 +1464,23 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
+bool llama_context::set_embeddings_layer_inp_attn(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // only the hyper-connection graphs have an attention input that differs from the layer input
+    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+
+    if (cparams.embeddings_layer_inp_attn != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_attn = value;
+
+    return true;
+}
+
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1819,7 +1848,7 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) try {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1842,7 +1871,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (moe_cache_t10 && (!moe_cache_t10->empty() || model.moe_cache_config.trace)) {
+            ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * t, bool ask, void * data) {
+                auto * ctx = static_cast<llama_context *>(data);
+                if (ctx->moe_cache_t10->owns(t)) {
+                    return ctx->moe_cache_t10->evaluate(t, ask);
+                }
+                return ctx->cparams.cb_eval ? ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data) : !ask;
+            }, this);
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 
@@ -1860,6 +1899,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+        if (moe_cache_t10 && !model.moe_cache_config.device_bytes.empty()) {
+            moe_cache_t10->validate_graph(gf, sched.get());
         }
 
         gf_res_prev_active = res;
@@ -1885,6 +1927,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+} catch (const std::exception & err) {
+    ggml_backend_sched_synchronize(sched.get());
+    if (moe_cache_t10) {
+        moe_cache_t10->invalidate();
+    }
+    sched_need_reserve = true;
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active = nullptr;
+    ret = GGML_STATUS_FAILED;
+    LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+    return nullptr;
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -3106,6 +3163,7 @@ llm_graph_params llama_context::graph_params(
         /*.gtype       =*/ gtype,
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
+        /*.moe_cache_t10 =*/ moe_cache_t10.get(),
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
@@ -4174,6 +4232,11 @@ void llama_context::perf_reset() {
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
+    if (moe_cache_t10) {
+        for (const auto & item : moe_cache_t10->memory_breakdown()) {
+            ret[item.first].context += item.second;
+        }
+    }
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
@@ -4206,6 +4269,10 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
 //
 // training
 //
+
+llama_moe_cache_t10 * llama_context::get_moe_cache() const {
+    return moe_cache_t10.get();
+}
 
 static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter param_filter, void * userdata) {
     if (!tensor || tensor->type != GGML_TYPE_F32) {
@@ -4779,6 +4846,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
 
+bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_layer_inp_attn(value);
+}
+
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
 }
@@ -5165,6 +5236,9 @@ void llama_perf_context_print(const llama_context * ctx) {
             __func__, data.t_eval_ms, data.n_eval, data.t_eval_ms / data.n_eval, 1e3 / data.t_eval_ms * data.n_eval);
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+    if (ctx && ctx->get_moe_cache()) {
+        ctx->get_moe_cache()->print_stats();
+    }
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
 }
 
@@ -5217,6 +5291,10 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+std::vector<llama_moe_cache_stats> llama_get_moe_cache_stats(const llama_context * ctx) {
+    return ctx && ctx->get_moe_cache() ? ctx->get_moe_cache()->stats() : std::vector<llama_moe_cache_stats>{};
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

@@ -1890,6 +1890,35 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+static void ggml_compute_forward_mul_mat_fp8_block(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * w = dst->src[0];
+    const struct ggml_tensor * x = dst->src[1];
+    const struct ggml_tensor * s = dst->src[2];
+    const struct ggml_tensor * ids = dst->src[3];
+    for (int64_t i = params->ith; i < ggml_nelements(dst); i += params->nth) {
+        const int64_t n = i % dst->ne[0];
+        const int64_t col = i / dst->ne[0] % dst->ne[1];
+        const int64_t t = i / (dst->ne[0]*dst->ne[1]) % dst->ne[2];
+        const int64_t batch = i / (dst->ne[0]*dst->ne[1]*dst->ne[2]);
+        const int64_t e = ids ? ggml_get_i32_nd(ids, col, t, 0, 0) : t / (x->ne[2]/w->ne[2]);
+        const int64_t b = batch / (x->ne[3]/w->ne[3]);
+        GGML_ASSERT(e >= -1 && e < w->ne[2]);
+        float total = 0;
+        if (e >= 0) {
+            const uint8_t * row = (const uint8_t *) w->data + n*w->nb[1] + e*w->nb[2] + b*w->nb[3];
+            for (int64_t k0 = 0; k0 < w->ne[0]; k0 += 128) {
+                float part = 0;
+                for (int64_t k = k0; k < MIN(k0+128, w->ne[0]); ++k) {
+                    float a = ggml_get_f32_nd(x, k, col % x->ne[1], t, batch);
+                    part += ggml_f8_e4m3_to_fp32(row[k*w->nb[0]]) * GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(a));
+                }
+                total += part * ggml_get_f32_nd(s, k0/128, n/128, e, b);
+            }
+        }
+        ((float *) dst->data)[i] = total;
+    }
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -1908,6 +1937,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
     }
 
     switch (tensor->op) {
+        case GGML_OP_MUL_MAT_FP8_BLOCK:
+            ggml_compute_forward_mul_mat_fp8_block(params, tensor);
+            break;
         case GGML_OP_DUP:
             {
                 ggml_compute_forward_dup(params, tensor);
@@ -2423,6 +2455,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CUMSUM:
         case GGML_OP_TRI:
         case GGML_OP_FILL:
+        case GGML_OP_MUL_MAT_FP8_BLOCK:
             {
                 n_tasks = n_threads;
             } break;

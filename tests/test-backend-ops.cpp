@@ -19,6 +19,8 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "llama-cpp.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6911,6 +6913,88 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
 }
 
 // GGML_OP_MUL_MAT_ID
+struct test_mul_mat_fp8_block : public test_case {
+    int k, m, tokens, experts, used;
+    bool strided;
+    ggml_type activation;
+
+    test_mul_mat_fp8_block(int k, int m, int tokens, int experts = 0, int used = 1, bool strided = false,
+                           ggml_type activation = GGML_TYPE_F32)
+        : k(k), m(m), tokens(tokens), experts(experts), used(used), strided(strided), activation(activation) {}
+
+    std::string vars() override {
+        return VARS_TO_STR7(k, m, tokens, experts, used, strided, activation);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int e = std::max(experts, 1);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, k + strided, m, e);
+        ggml_set_name(w, "fp8_storage");
+        if (strided) {
+            w = ggml_view_3d(ctx, w, k, m, e, w->nb[1], w->nb[2], 1);
+        }
+        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (k+127)/128, (m+127)/128, e);
+        ggml_set_name(s, "block_scale");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, activation, k, experts ? 1 : tokens, experts ? tokens : 1);
+        ggml_tensor * ids = experts ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens) : nullptr;
+        ggml_set_name(x, "activations");
+        if (ids) {
+            ggml_set_name(ids, "routing");
+        }
+        return ggml_mul_mat_fp8_block(ctx, w, x, s, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto * w = ggml_get_tensor(ctx, "fp8_storage");
+        std::vector<uint8_t> bytes(std::min<size_t>(65536, ggml_nbytes(w)));
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = uint8_t(16 + (i*17 % 68) + ((i % 3 == 0) ? 128 : 0));
+        }
+        // Signed zeros, subnormals, the ties-to-even endpoints around one and finite saturation.
+        const uint8_t edge[] = {0, 128, 1, 129, 2, 56, 58, 126, 254};
+        std::copy_n(edge, std::min(sizeof(edge), bytes.size()), bytes.begin());
+        for (size_t off = 0; off < ggml_nbytes(w); off += bytes.size()) {
+            ggml_backend_tensor_set(w, bytes.data(), off, std::min(bytes.size(), ggml_nbytes(w)-off));
+        }
+        auto * x = ggml_get_tensor(ctx, "activations");
+        std::vector<float> a(ggml_nelements(x));
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = float(int(i*7 % 53)-26)/19;
+        }
+        if (activation == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> half(a.size());
+            ggml_fp32_to_fp16_row(a.data(), half.data(), a.size());
+            ggml_backend_tensor_set(x, half.data(), 0, ggml_nbytes(x));
+        } else if (activation == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> bf(a.size());
+            ggml_fp32_to_bf16_row_ref(a.data(), bf.data(), a.size());
+            ggml_backend_tensor_set(x, bf.data(), 0, ggml_nbytes(x));
+        } else {
+            ggml_backend_tensor_set(x, a.data(), 0, ggml_nbytes(x));
+        }
+        if (experts) {
+            auto * ids = ggml_get_tensor(ctx, "routing");
+            std::vector<int32_t> routes(ggml_nelements(ids));
+            for (int t = 0; t < tokens; ++t) {
+                for (int j = 0; j < used; ++j) {
+                    routes[t*used+j] = strided && (t+j)%5 == 0 ? -1 : (t*13 + j*7) % experts;
+                }
+            }
+            ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+        }
+        auto * s = ggml_get_tensor(ctx, "block_scale");
+        std::vector<float> scales(ggml_nelements(s));
+        for (size_t i = 0; i < scales.size(); ++i) {
+            scales[i] = float(1 + i % 31) / 16;
+        }
+        ggml_backend_tensor_set(s, scales.data(), 0, scales.size()*sizeof(float));
+    }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        return 2ull*k*m*tokens*used;
+    }
+};
+
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -12261,6 +12345,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_fp8_block(129, 131, 32, 0, 1, true, type));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(129, 131, 32, 8, 4, true, type));
+    }
+    for (int n : {1, 4, 8, 32}) {
+        test_cases.emplace_back(new test_mul_mat_fp8_block(259, 135, n, 0, 1, true));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(259, 135, n, 8, 4, true));
+    }
+
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));
@@ -15300,6 +15393,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
 
+    for (int hs : {64, 128, 256}) {
+        for (int batch : {1, 2, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {1, 1}, 256, batch, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+        }
+    }
+
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
@@ -15501,6 +15600,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 512, true, false, 0, 0,
                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
+    // Multi-query Q8 KV with six query heads per KV head.
+    for (int64_t nb : { 2, 4, 5, 8, 9, 16, 17 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 2}, 512, 7, true, true, 0, 5, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 7, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 513, 7, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, 7, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, 7, true, false, 8, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    for (int64_t nb : { 4, 16, 64 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    for (int64_t nb : { 64, 256, 257 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     }
 
     // mask broadcast over Q heads and batches
@@ -15963,6 +16078,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    for (int n : {1, 4, 8, 128}) {
+        test_cases.emplace_back(new test_mul_mat_fp8_block(2048, 512, n));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(512, 2048, n));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(2048, 512, n, 256, 8));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(512, 2048, n, 256, 8));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
@@ -16374,6 +16495,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 }
                 test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {IW_IH, IW_IH, IC, 1}, {K, K, IC, 1}, 1, 1, 1, 1, 1, 1, true));
             }
+        }
+    }
+
+    for (int64_t kv : { 4096, 32768, 131072 }) {
+        for (int64_t nb : { 1, 4, 8, 16 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
 
@@ -17190,6 +17317,161 @@ static void show_test_coverage() {
     printf("  Coverage: %.1f%%\n", (double)covered_ops.size() / all_ops.size() * 100.0);
 }
 
+static int test_moe_cache(const char * path, const char * device_names, int64_t budget_mib) {
+    ggml_backend_load_all();
+    const bool cpu = strcmp(device_names, "CPU") == 0;
+    std::vector<ggml_backend_dev_t> devices;
+    if (!cpu) {
+        std::istringstream names(device_names);
+        std::string name;
+        while (std::getline(names, name, ',')) {
+            auto dev = ggml_backend_dev_by_name(name.c_str());
+            if (!dev || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) != "CUDA") {
+                throw std::runtime_error("required CUDA device unavailable: " + name);
+            }
+            devices.push_back(dev);
+        }
+        if (devices.empty()) {
+            throw std::runtime_error("no CUDA devices selected");
+        }
+    }
+    devices.push_back(nullptr);
+    struct mode {
+        const char * name;
+        int64_t budget;
+        int64_t pin;
+        bool reuse;
+        bool prefill;
+        bool trace;
+    };
+    std::vector<mode> modes = {{"resident", 0, 0, true, false, false}};
+    if (cpu) {
+        modes.push_back({"trace", 0, 0, true, false, true});
+    } else {
+        modes.push_back({"lru-staging", budget_mib, 0, true, false, false});
+        modes.push_back({"lru-pinned", budget_mib, 1024, true, false, false});
+        modes.push_back({"demand-no-reuse", budget_mib, 0, false, false, false});
+        modes.push_back({"double-prefill", budget_mib, 1024, true, true, false});
+        modes.push_back({"full-cache", 64, 1024, true, false, false});
+    }
+    std::vector<float> reference;
+    for (const auto & mode : modes) {
+        auto mp = llama_model_default_params();
+        mp.devices = devices.data();
+        mp.n_gpu_layers = cpu ? 0 : 999;
+        mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        std::vector<float> split(llama_max_devices(), 1.0f);
+        mp.tensor_split = split.data();
+        std::vector<llama_model_kv_override> overrides;
+        auto option = [&](const std::string & key, int64_t value) {
+            llama_model_kv_override kv = {};
+            const auto name = "llama.cpp.moe_cache." + key;
+            if (name.size() >= sizeof(kv.key)) {
+                throw std::runtime_error("invalid cache option");
+            }
+            std::copy(name.begin(), name.end(), kv.key);
+            kv.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+            kv.val_i64 = value;
+            overrides.push_back(kv);
+        };
+        for (auto dev : devices) {
+            if (dev) { option(ggml_backend_dev_name(dev), mode.budget); }
+        }
+        option("trace", mode.trace);
+        option("reuse", mode.reuse);
+        option("prefill_double", mode.prefill);
+        option("pin_mib", mode.pin);
+        overrides.push_back({});
+        mp.kv_overrides = overrides.data();
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 512;
+        cp.n_batch = cp.n_ubatch = 64;
+        cp.n_seq_max = 1;
+        cp.n_threads = cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
+        std::vector<llama_moe_cache_stats> estimated;
+        if (mode.budget) {
+            mp.no_alloc = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model_ptr model(llama_model_load_from_file(path, mp));
+            if (!model) { throw std::runtime_error("no_alloc model failed"); }
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) { throw std::runtime_error("no_alloc context failed"); }
+            estimated = llama_get_moe_cache_stats(ctx.get());
+        }
+        mp.no_alloc = false;
+        mp.load_mode = LLAMA_LOAD_MODE_AUTO;
+        llama_model_ptr model(llama_model_load_from_file(path, mp));
+        if (!model || llama_model_n_expert(model.get()) == 0) {
+            throw std::runtime_error("use a small MoE fixture");
+        }
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) { throw std::runtime_error("MoE context failed"); }
+        const auto vocab = llama_model_get_vocab(model.get());
+        const int nv = llama_vocab_n_tokens(vocab);
+        std::vector<float> output;
+        std::vector<llama_moe_cache_stats> first;
+        auto batch = llama_batch_init(64, 0, 1);
+        try {
+            for (int pass = 0; pass < 2; ++pass) {
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                int pos = 0;
+                for (int count : {1, 1, 31, 32, -8, 2, 64, 1, 1}) {
+                    if (count < 0) {
+                        pos += count;
+                        if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos, -1)) { throw std::runtime_error("MoE rollback failed"); }
+                        continue;
+                    }
+                    batch.n_tokens = count;
+                    for (int i = 0; i < count; ++i) {
+                        batch.token[i] = (pos + i) % nv;
+                        batch.pos[i] = pos + i;
+                        batch.n_seq_id[i] = 1;
+                        batch.seq_id[i][0] = 0;
+                        batch.logits[i] = true;
+                    }
+                    if (llama_decode(ctx.get(), batch) != 0) { throw std::runtime_error("MoE decode failed"); }
+                    for (int i = 0; i < count; ++i) {
+                        const auto * logits = llama_get_logits_ith(ctx.get(), i);
+                        output.insert(output.end(), logits, logits + nv);
+                    }
+                    pos += count;
+                }
+                const auto stats = llama_get_moe_cache_stats(ctx.get());
+                if (mode.budget && stats.size() != estimated.size()) { throw std::runtime_error("cache device count differs from fit"); }
+                for (size_t i = 0; i < stats.size(); ++i) {
+                    const auto & s = stats[i];
+                    if (s.cache_bytes != estimated[i].cache_bytes || s.requests != s.hits + s.misses || s.h2d_bytes == 0 || (!mode.pin && s.pinned_bytes)) {
+                        throw std::runtime_error("invalid expert cache accounting");
+                    }
+                    if (!mode.reuse && (s.hits || s.h2d_bytes != s.miss_bytes)) { throw std::runtime_error("no-reuse control kept experts"); }
+                    if (pass && strcmp(mode.name, "full-cache") == 0 && s.h2d_bytes != first[i].h2d_bytes) { throw std::runtime_error("full cache lost residency across graph rebuilds"); }
+                }
+                if (!pass) { first = stats; }
+            }
+        } catch (...) {
+            llama_batch_free(batch);
+            throw;
+        }
+        llama_batch_free(batch);
+        if (reference.empty()) { reference = output; }
+        if (output.size() != reference.size()) { throw std::runtime_error("MoE output size differs"); }
+        double error = 0, scale = 0;
+        for (size_t i = 0; i < output.size(); ++i) {
+            if (!std::isfinite(output[i])) { throw std::runtime_error("non-finite MoE logits"); }
+            const double diff = output[i] - reference[i];
+            error += diff * diff;
+            scale += double(reference[i]) * reference[i];
+        }
+        const double nmse = error / std::max(scale, 1e-30);
+        printf("MoE cache %s: %zu logits, NMSE %.9g\n", mode.name, output.size(), nmse);
+        if (nmse > 1e-6) { throw std::runtime_error("cached MoE logits differ from resident reference"); }
+        llama_perf_context_print(ctx.get());
+    }
+    return 0;
+}
+
 static void usage(char ** argv) {
     printf("Usage: %s [mode] [options]\n\n", argv[0]);
     printf("Valid modes:\n");
@@ -17207,6 +17489,7 @@ static void usage(char ** argv) {
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
     printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
+    printf("    --moe-cache-test MODEL CPU|CUDA0[,CUDA1,...] MiB runs fixture cache/trace integration checks\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
     printf("  %s -o ADD,MUL_MAT\n", argv[0]);
@@ -17217,6 +17500,18 @@ static void usage(char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 5 && strcmp(argv[1], "--moe-cache-test") == 0) {
+        try {
+            const std::string value(argv[4]);
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) { throw std::runtime_error("invalid cache budget"); }
+            const auto mib = std::stoll(value);
+            if (mib < 1 || mib > 64) { throw std::runtime_error("fixture budget must be between 1 and 64 MiB"); }
+            return test_moe_cache(argv[2], argv[3], mib);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "MoE cache test failed: %s\n", e.what());
+            return 1;
+        }
+    }
     test_mode mode = MODE_TEST;
     output_formats output_format = CONSOLE;
     const char * op_names_filter = nullptr;

@@ -24,12 +24,18 @@
 struct common_ngram_simple_config {
     uint16_t   size_ngram;      // size of n-grams to lookup in self-mode
     uint16_t   size_mgram;      // size of m-grams to draft in self-mode
+    uint16_t   min_draft = 0;   // skip matches with shorter continuations (0 keeps the default search)
 };
 
 // Searches for a n-gram in the history and checks whether a draft sequence should be generated.
 llama_tokens common_ngram_simple_draft(
         const common_ngram_simple_config & config,
         const llama_tokens & tokens, llama_token sampled);
+
+// Fuse a history match into a model draft. Extension needs prior acceptance evidence.
+void common_ngram_simple_fuse(
+        const llama_tokens & tokens, llama_token sampled,
+        llama_tokens & draft, int32_t n_max, bool extend);
 
 
 // n-gram map

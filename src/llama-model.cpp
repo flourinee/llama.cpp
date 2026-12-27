@@ -1545,7 +1545,10 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
     }
 }
 
-llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+llama_model::llama_model(const llama_model_params & params) : moe_cache_config(params.kv_overrides), params(params), pimpl(std::make_unique<impl>()) {
+    if (!moe_cache_config.device_bytes.empty() && (params.split_mode != LLAMA_SPLIT_MODE_LAYER || (params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern))) {
+        throw std::runtime_error("MoE cache requires layer split and no tensor buffer overrides");
+    }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -2532,6 +2535,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED));
     const std::pair<const char *, std::unordered_map<const ggml_tensor *, ggml_tensor *> *> scale_suffixes[] = {
         { "scale",       &w_scales.scale       },
+        { "block_scale", &w_scales.scale       },
         { "input_scale", &w_scales.input_scale },
     };
     for (const auto & [suffix, map] : scale_suffixes) {
@@ -3656,6 +3660,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_h_nextn_dev();
 
     llm->res->set_outputs(params);
+
+    if (params.moe_cache_t10 && !params.moe_cache_t10->empty()) {
+        params.moe_cache_t10->validate_graph(llm->res->get_gf(), nullptr);
+    }
 
     return llm->res->get_gf();
 }

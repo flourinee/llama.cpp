@@ -2,6 +2,7 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "ngram-map.h"
 #include "speculative.h"
 
 #include <cmath>
@@ -16,6 +17,52 @@
 
 static void test(void) {
     common_params params;
+
+    {
+        auto history = [](int n) {
+            llama_tokens tokens = { 999 };
+            for (int i = 0; i < n; ++i) {
+                tokens.push_back(100 + i);
+            }
+            for (int i = 0; i < 40; ++i) {
+                tokens.push_back(200 + i);
+            }
+            tokens.push_back(999);
+            for (int i = 0; i < n - 1; ++i) {
+                tokens.push_back(100 + i);
+            }
+            return tokens;
+        };
+        auto fused = [&](int n, llama_tokens draft, int limit, bool extend) {
+            common_ngram_simple_fuse(history(n), 99 + n, draft, limit, extend);
+            return draft;
+        };
+        assert(fused(12, {1, 2, 3}, 15, false) == llama_tokens({200, 201, 202}));
+        assert(fused(12, {1, 2, 3}, 4, true) == llama_tokens({200, 201, 202, 203}));
+        assert(fused(12, {1, 2, 3}, 1, false) == llama_tokens({200}));
+        assert(fused(8, {200, 201, 3}, 4, true) == llama_tokens({200, 201, 202, 203}));
+        assert(fused(8, {200, 1, 3}, 4, true) == llama_tokens({200, 1, 3}));
+        assert(fused(6, {200, 201, 3}, 4, true) == llama_tokens({200, 201, 202, 203}));
+        assert(fused(5, {200, 201, 3}, 4, true) == llama_tokens({200, 201, 3}));
+        assert(fused(12, {}, 15, true).empty());
+        assert(fused(12, {1, 2, 3}, 0, true) == llama_tokens({1, 2, 3}));
+        llama_tokens repeated(80, 100), draft(7, 1);
+        common_ngram_simple_fuse(repeated, 100, draft, 15, true);
+        assert(draft == llama_tokens(15, 100));
+        llama_tokens short_match(40, 999);
+        short_match.insert(short_match.end(), 7, 100);
+        draft = {100, 1};
+        common_ngram_simple_fuse(short_match, 100, draft, 1, false);
+        assert(draft == llama_tokens({100, 1}));
+
+        common_params_speculative spec;
+        spec.draft.lookup = true;
+        try {
+            common_speculative_ptr invalid(common_speculative_init(spec, 1));
+            assert(false);
+        } catch (const std::invalid_argument &) {
+        }
+    }
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
                                    int32_t total, int32_t per_seq) {
@@ -197,6 +244,19 @@ static void test(void) {
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     {
+        common_params fit_params;
+        assert(fit_params.fit_policy == "legacy");
+        argv = {"binary_name", "--fit-policy", "unknown"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        argv = {"binary_name", "-m", "model.gguf", "--fit-policy", "balanced", "--fit-target", "512,1024,1536", "-c", "131072"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(fit_params.fit_policy == "balanced");
+        assert(fit_params.n_ctx == 131072);
+        assert(fit_params.fit_params_target[0] == 512 * 1024 * 1024);
+        assert(fit_params.fit_params_target[2] == size_t(1536) * 1024 * 1024);
+    }
+
+    {
         common_params penalty_params;
         assert(penalty_params.sampling.penalty_last_n == 64);
         assert(penalty_params.sampling.dry_penalty_last_n == 64);
@@ -252,6 +312,38 @@ static void test(void) {
 
     printf("test-arg-parser: test valid usage\n\n");
 
+    {
+        common_params moe;
+        argv = {"binary_name", "--moe-cache", "CUDA0=2048,CUDA1=4096,CUDA2=0", "--moe-cache", "CUDA0=3072",
+                "--moe-prefill", "double", "--moe-cache-trace", "--moe-cache-pin-mib", "0", "--moe-cache-policy", "lru"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), moe, LLAMA_EXAMPLE_SERVER));
+        std::map<std::string, int64_t> values;
+        for (const auto & kv : moe.kv_overrides) {
+            if (kv.key[0]) {
+                assert(kv.tag == LLAMA_KV_OVERRIDE_TYPE_INT);
+                assert(values.emplace(kv.key, kv.val_i64).second);
+            }
+        }
+        assert(values.at("llama.cpp.moe_cache.CUDA0") == 3072);
+        assert(values.at("llama.cpp.moe_cache.CUDA1") == 4096);
+        assert(values.at("llama.cpp.moe_cache.CUDA2") == 0);
+        assert(values.at("llama.cpp.moe_cache.prefill_double") == 1);
+        assert(values.at("llama.cpp.moe_cache.trace") == 1);
+        assert(values.at("llama.cpp.moe_cache.pin_mib") == 0);
+        assert(values.at("llama.cpp.moe_cache.reuse") == 1);
+        assert(moe.kv_overrides.back().key[0] == 0);
+        for (const auto & value : {"", "CPU=1", "CUDA=1", "CUDA0=-1", "CUDA0=1.5", "CUDA0=1,", "CUDA0=1,,CUDA1=1", "CUDA0=18446744073709551615"}) {
+            common_params invalid;
+            argv = {"binary_name", "--moe-cache", value};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid, LLAMA_EXAMPLE_SERVER));
+        }
+        for (const auto & option : {"--moe-prefill", "--moe-cache-policy", "--moe-cache-pin-mib"}) {
+            common_params invalid;
+            argv = {"binary_name", option, "invalid"};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
@@ -294,6 +386,17 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    {
+        common_params lookup_params;
+        assert(!lookup_params.speculative.draft.lookup);
+        argv = {"binary_name", "--spec-draft-lookup", "--spec-draft-n-max", "15"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), lookup_params, LLAMA_EXAMPLE_SERVER));
+        assert(lookup_params.speculative.draft.lookup && lookup_params.speculative.draft.n_max == 15);
+        argv = {"binary_name", "--no-spec-draft-lookup"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), lookup_params, LLAMA_EXAMPLE_SERVER));
+        assert(!lookup_params.speculative.draft.lookup);
+    }
 
     {
         common_params synth_params;

@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-model.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -560,6 +561,7 @@ llama_model_loader::llama_model_loader(
     }
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
+    moe_cache_config = llama_moe_cache_config(param_overrides_p);
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
@@ -1049,7 +1051,8 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             {
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
                 ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
-                op_tensor = ggml_mul_mat_ext(ctx, w, b, s, nullptr);
+                op_tensor = llama_weight_scales::is_block(scale_meta) ? ggml_mul_mat_fp8_block(ctx, w, b, s, nullptr) :
+                    ggml_mul_mat_ext(ctx, w, b, s, nullptr);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
@@ -1059,7 +1062,8 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
                 ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
                 ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
-                op_tensor = ggml_mul_mat_id_ext(ctx, w, b, ids, s, nullptr);
+                op_tensor = llama_weight_scales::is_block(scale_meta) ? ggml_mul_mat_fp8_block(ctx, w, b, s, ids) :
+                    ggml_mul_mat_id_ext(ctx, w, b, ids, s, nullptr);
             } break;
         case GGML_OP_ADD:
             {
@@ -1285,7 +1289,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool is_matmul = info.op == GGML_OP_MUL_MAT || info.op == GGML_OP_MUL_MAT_ID;
         const bool is_matmul_weight = is_matmul && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & TENSOR_NO_SCALE);
         const bool is_matmul_scale  = is_matmul && tn.suffix != nullptr &&
-            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
+            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "block_scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
 
         if ((flags & TENSOR_NO_SCALE) && ggml_needs_scale(t_meta->type)) {
             throw std::runtime_error(format("tensor '%s' takes no weight scale, so type %s is not supported; re-convert the model",
@@ -1332,7 +1336,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         const ggml_tensor * scale_meta = nullptr;
-        ggml_tensor user_scale_meta = {};
+        ggml_tensor user_scale_meta = {}, user_block = {};
         if (is_matmul_weight && (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID)) {
             const std::string scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid).str();
             scale_meta = get_tensor_meta(scale_name.c_str());
@@ -1344,9 +1348,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     scale_meta = &user_scale_meta;
                 }
             }
-            if (!scale_meta && ggml_needs_scale(t_meta->type)) {
+            const std::string block_name = LLM_TN_IMPL(tn.arch, tn.tensor, "block_scale", tn.bid, tn.xid).str();
+            const auto * block = get_tensor_meta(block_name.c_str());
+            if (!block && files.empty()) {
+                const auto tid = gguf_find_tensor(metadata, block_name.c_str());
+                if (tid >= 0) {
+                    user_block.type = gguf_get_tensor_type(metadata, tid);
+                    memcpy(user_block.ne, gguf_get_tensor_ne(metadata, tid), sizeof(user_block.ne));
+                    ggml_set_name(&user_block, block_name.c_str());
+                    block = &user_block;
+                }
+            }
+            if (block && (scale_meta || block->type != GGML_TYPE_F32 || t_meta->type != GGML_TYPE_F8_E4M3 ||
+                    block->ne[0] != (t_meta->ne[0]+127)/128 || block->ne[1] != (t_meta->ne[1]+127)/128 ||
+                    block->ne[2] != t_meta->ne[2] || block->ne[3] != t_meta->ne[3])) {
+                throw std::runtime_error(format("invalid or conflicting FP8 block scale %s for %s", block_name.c_str(), tn.str().c_str()));
+            }
+            if (!scale_meta && !block && ggml_needs_scale(t_meta->type)) {
+                const std::string expected = t_meta->type == GGML_TYPE_F8_E4M3 ? scale_name + " or " + block_name : scale_name;
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
-                    tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
+                    tn.str().c_str(), ggml_type_name(t_meta->type), expected.c_str()));
             }
             if (scale_meta && op == GGML_OP_MUL_MAT && !ggml_is_scalar(scale_meta) &&
                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1])) {
@@ -1356,6 +1377,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[2]) &&
                     !(scale_meta->ne[0] == t_meta->ne[1] && scale_meta->ne[1] == t_meta->ne[2] && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1)) {
                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar, per expert or per output channel and expert", scale_name.c_str()));
+            }
+            if (block) {
+                scale_meta = block;
             }
         }
 
@@ -1384,6 +1408,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         ggml_backend_buffer_type_t buft = nullptr;
+
+        if (op == GGML_OP_MUL_MAT_ID && moe_cache_config.budget(buft_list->front().first)) {
+            buft = ggml_backend_cpu_buffer_type();
+        }
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1563,8 +1591,9 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
             if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
                 scale_name.resize(scale_name.size() - 7);
             }
-            scale_name += ".scale";
-            if (!created.count(scale_name)) {
+            if (!created.count(scale_name + ".scale") &&
+                    !(t->type == GGML_TYPE_F8_E4M3 && created.count(scale_name + ".block_scale"))) {
+                scale_name += ".scale";
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing or not used by this architecture; re-convert the model",
                     ggml_get_name(t), ggml_type_name(t->type), scale_name.c_str()));
             }

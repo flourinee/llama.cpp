@@ -77,6 +77,9 @@ llama_tokens common_ngram_simple_draft(
     size_t match_pos = 0; // we ignore position 0, position 0 == no match
                           // search backwards, but skip the current match (we are currently there)
     for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
+        if (config.min_draft > 0 && cur_len - j - n_draft_min < config.min_draft) {
+            continue;
+        }
         bool match = true;
         for (size_t k = 0; k < pattern.size(); ++k) {
             if (tokens[j + k] != pattern[k]) {
@@ -97,7 +100,7 @@ llama_tokens common_ngram_simple_draft(
             n_draft_max,
             cur_len - (match_pos + n_draft_min)
             );
-    if (copy_max < n_draft_min) {
+    if (copy_max < (config.min_draft > 0 ? config.min_draft : n_draft_min)) {
         return draft_tokens;
     }
     LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
@@ -109,6 +112,33 @@ llama_tokens common_ngram_simple_draft(
         draft_tokens.push_back(tokens[match_pos + n_draft_min + j]);
     }
     return draft_tokens;
+}
+
+
+void common_ngram_simple_fuse(
+        const llama_tokens & tokens, llama_token sampled,
+        llama_tokens & draft, int32_t n_max, bool extend) {
+    if (draft.empty() || n_max <= 0) {
+        return;
+    }
+
+    const size_t limit = extend ? (size_t) n_max : std::min((size_t) n_max, draft.size());
+    for (uint16_t n = 12; n >= 6; --n) {
+        const common_ngram_simple_config config = {
+            n, (uint16_t) std::min<size_t>(UINT16_MAX, std::max<size_t>(n, limit)),
+            (uint16_t) std::min<size_t>(UINT16_MAX, limit),
+        };
+        auto match = common_ngram_simple_draft(config, tokens, sampled);
+        if (match.empty()) {
+            continue;
+        }
+        if (n < 12 && (draft.size() < 2 || match.size() < 2 || match[0] != draft[0] || match[1] != draft[1])) {
+            continue;
+        }
+        match.resize(std::min(limit, match.size()));
+        draft = std::move(match);
+        return;
+    }
 }
 
 

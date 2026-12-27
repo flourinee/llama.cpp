@@ -12,6 +12,25 @@
 #include <string>
 #include <vector>
 
+struct llama_moe_cache_stats {
+    std::string device;
+    uint64_t cache_bytes = 0;
+    uint64_t host_bytes = 0;
+    uint64_t pinned_bytes = 0;
+    uint64_t staging_bytes = 0;
+    uint64_t prefill_bytes = 0; // subset of cache_bytes
+    uint64_t requests = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t miss_bytes = 0;
+    uint64_t h2d_bytes = 0;
+    uint64_t copy_wait_us = 0;
+    uint64_t decode_miss_bytes = 0;
+    uint64_t prefill_h2d_bytes = 0;
+};
+
+// Cumulative counters. Read on the thread that calls llama_decode.
+LLAMA_API std::vector<llama_moe_cache_stats> llama_get_moe_cache_stats(const llama_context * ctx);
 //
 // llama architecture queries
 //
@@ -34,6 +53,10 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+
+// Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+// instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(

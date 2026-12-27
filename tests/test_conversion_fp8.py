@@ -23,6 +23,7 @@ from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
+from conversion.muse_glimmer import MuseGlimmerModel
 from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
 from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
@@ -133,6 +134,160 @@ class TestFP8Conversion(unittest.TestCase):
                     self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
                     np.testing.assert_array_equal(gguf.dequantize(data, dtype), weight.float().numpy())
                     np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [0.25, 0.25] if channel_scale else [0.25])
+
+    def test_qwen4_expert_block_scales(self):
+        config = {"model_type": "qwen4exp", "architectures": ["Qwen4ExpForCausalLM"],
+                  "num_experts": 2, "mtp_num_hidden_layers": 1, "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}}
+        tensors = {}
+        for e in (1, 0):
+            for proj in ("gate", "up", "down"):
+                key = f"model.layers.0.mlp.experts.{e}.{proj}_proj.weight"
+                sample = torch.full((129, 130), float(e + 1))
+                # E4M3FN with subnormals, ties to even and finite saturation (microxcaling's elementwise rules).
+                sample[0, :11] = torch.tensor([0., -0., 2**-9, 2**-10, 3*2**-10, 1., 1.0625, 1.1875, 448., 500., -500.])
+                tensors[key] = sample.clamp(-448, 448).to(torch.float8_e4m3fn)
+                self.assertEqual(tensors[key][0, :11].view(torch.uint8).tolist(),
+                                 [0, 128, 1, 0, 2, 56, 56, 58, 126, 126, 254])
+                tensors[key + "_scale_inv"] = torch.arange(1, 5, dtype=torch.float32).reshape(2, 2) + 5*e
+        dense = "model.layers.0.mlp.shared_expert.up_proj.weight"
+        tensors[dense] = tensors["model.layers.0.mlp.experts.1.up_proj.weight"].clone()
+        tensors[dense + "_scale_inv"] = torch.tensor([[1., 2.], [8., 4.]])
+        result = self.convert(Qwen4ExpTextModel, tensors, hparams_override=config)
+        np.testing.assert_array_equal(result["blk.0.ffn_up_shexp.block_scale"][1], tensors[dense + "_scale_inv"].numpy())
+        np.testing.assert_array_equal(result["blk.0.ffn_up_shexp.weight"][1], tensors[dense].view(torch.uint8).numpy())
+        for proj in ("gate", "up", "down"):
+            prefix = f"blk.0.ffn_{proj}_exps"
+            dtype, data = result[prefix + ".weight"]
+            self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
+            for e in range(2):
+                key = f"model.layers.0.mlp.experts.{e}.{proj}_proj.weight"
+                np.testing.assert_array_equal(data[e], tensors[key].view(torch.uint8).numpy())
+                np.testing.assert_array_equal(result[prefix + ".block_scale"][1][e], tensors[key + "_scale_inv"].numpy())
+        key = "model.layers.0.mlp.experts.0.up_proj.weight_scale_inv"
+        tensors[key] = torch.ones(2, 1)
+        with self.assertRaisesRegex(ValueError, "Invalid block scale"):
+            self.convert(Qwen4ExpTextModel, tensors, hparams_override=config)
+        del tensors[key]
+        with self.assertRaisesRegex(ValueError, "up_proj.weight.*scale is missing"):
+            self.convert(Qwen4ExpTextModel, tensors, hparams_override=config)
+
+    def test_qwen4_int4_groups(self):
+        def group(size, target):
+            return {"targets": [target], "format": "pack-quantized", "weights": {
+                "num_bits": 4, "type": "int", "strategy": "group", "symmetric": True, "group_size": size}}
+        config = {"model_type": "qwen4exp", "architectures": ["Qwen4MoeForCausalLM"], "mtp_num_hidden_layers": 1,
+                  "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_value_head_dim": 128,
+                  "quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized",
+                      "config_groups": {"mtp": group(32, r"re:^mtp\..*\.experts\..*"), "trunk": group(128, "Linear")}}}
+        tensors = {}
+        expected = {}
+        def add(name, size, seed):
+            g = torch.Generator().manual_seed(seed)
+            codes = torch.randint(16, (2, 512), generator=g, dtype=torch.int32)
+            scale = torch.arange(1, 1 + 1024 // size).reshape(2, -1).half() / 128
+            bits = codes.reshape(2, -1, 8) << (4 * torch.arange(8, dtype=torch.int32))
+            tensors[name + "_packed"] = bits.sum(-1, dtype=torch.int32)
+            tensors[name + "_scale"] = scale
+            tensors[name + "_shape"] = torch.tensor(codes.shape)
+            expected[name] = ((codes - 8) * scale.float().repeat_interleave(size, dim=1)).numpy()
+
+        dense = "model.language_model.layers.0.linear_attn.out_proj.weight"
+        add(dense, 128, 100)
+        for prefix, size in (("model.language_model", 128), ("mtp", 32)):
+            for expert in (1, 0):
+                for proj in ("down", "up", "gate"):
+                    add(f"{prefix}.layers.0.mlp.experts.{expert}.{proj}_proj.weight", size, len(tensors))
+        for eager in (False, True):
+            result = self.convert(Qwen4ExpTextModel, tensors, eager=eager, hparams_override=config)
+            for layer, prefix in enumerate(("model.language_model", "mtp")):
+                for proj in ("down", "up", "gate"):
+                    dtype, data = result[f"blk.{layer}.ffn_{proj}_exps.weight"]
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.Q4_0)
+                    ref = np.stack([expected[f"{prefix}.layers.0.mlp.experts.{i}.{proj}_proj.weight"] for i in range(2)])
+                    np.testing.assert_array_equal(gguf.dequantize(data, dtype), ref)
+            dtype, data = result["blk.0.ssm_out.weight"]
+            permuted = expected[dense].reshape(2, 4, 128)[:, [0, 2, 1, 3]].reshape(2, 512)
+            np.testing.assert_array_equal(gguf.dequantize(data, dtype), permuted)
+        for suffix, value, message in [
+            ("_shape", torch.tensor([2, 511]), "Invalid INT4 layout"),
+            ("_zero_point", torch.zeros((2, 4)), "zero point"),
+            ("_scale", torch.full((2, 4), 0.1), "Cannot preserve INT4 scales"),
+        ]:
+            with self.assertRaisesRegex(ValueError, message):
+                self.convert(Qwen4ExpTextModel, {**tensors, dense + suffix: value}, hparams_override=config)
+
+    def test_qwen4_mixed_nvfp4(self):
+        prefix = "model.language_model.layers.0.mlp.experts"
+        config = {"model_type": "qwen4exp", "architectures": ["Qwen4MoeForCausalLM"], "mtp_num_hidden_layers": 1,
+                  "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+                      "quantized_layers": {prefix: {"quant_algo": "NVFP4"}}}}
+        tensors = {}
+        for e in (1, 0):
+            name = f"{prefix}.{e}.up_proj"
+            tensors[name + ".weight"] = (torch.arange(64, dtype=torch.uint8) * 7 + e).reshape(2, 32)
+            tensors[name + ".weight_scale"] = (torch.arange(8) + e).reshape(2, 4).to(torch.float8_e4m3fn)
+            tensors[name + ".weight_scale_2"] = torch.tensor([0.25 * (e + 1)])
+            tensors[name + ".input_scale"] = torch.tensor([0.125 * (e + 1)])
+        for eager in (True, False):
+            result = self.convert(Qwen4ExpTextModel, tensors, eager=eager, hparams_override=config)
+            dtype, data = result["blk.0.ffn_up_exps.weight"]
+            self.assertEqual(dtype, gguf.GGMLQuantizationType.NVFP4)
+            np.testing.assert_array_equal(result["blk.0.ffn_up_exps.scale"][1], [0.25, 0.5])
+            np.testing.assert_array_equal(result["blk.0.ffn_up_exps.input_scale"][1], [0.125, 0.25])
+            for e in range(2):
+                name = f"{prefix}.{e}.up_proj"
+                np.testing.assert_array_equal(data[e, :, :4], tensors[name + ".weight_scale"].view(torch.uint8).numpy())
+                packed = data[e, :, 4:].reshape(2, 4, 8)
+                codes = np.concatenate((packed & 15, packed >> 4), axis=-1).reshape(2, 32, 2)
+                np.testing.assert_array_equal(codes[..., 0] | (codes[..., 1] << 4), tensors[name + ".weight"].numpy())
+        with self.assertRaisesRegex(ValueError, "invalid NVFP4 expert IDs"):
+            self.convert(Qwen4ExpTextModel, {k:v for k,v in tensors.items() if ".experts.0." in k}, hparams_override=config)
+        with self.assertRaisesRegex(ValueError, "Invalid NVFP4 block scale"):
+            self.convert(Qwen4ExpTextModel, {**tensors, name + ".weight_scale": torch.full((2, 4), 127, dtype=torch.uint8)}, hparams_override=config)
+
+    def test_muse_fractional_and_nvfp4_rows(self):
+        key = "model.layers.0.self_attn.q_proj.weight"
+        config = {"model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"],
+                  "hidden_size": 256, "head_dim": 256, "qk_scale_factor": 0.5}
+        packed = torch.arange(256, dtype=torch.uint8).reshape(256, 1).repeat(1, 128)
+        order = torch.arange(256).reshape(2, 128).T.flatten()
+        scale = torch.full((256, 1), 0.125, dtype=torch.float16)
+        offset = torch.full_like(scale, -7.125)
+        tensors = {key + "_packed": packed, key + "_scale": scale, key + "_offset": offset}
+        config["quantization_config"] = {"quant_method": "fractional_q4"}
+        codes = torch.stack([packed & 15, packed >> 4], dim=-1).flatten(1)
+        reference = ((codes.float() + offset.float()) * scale.float())[order].numpy()
+        for eager in (True, False):
+            result = self.convert(MuseGlimmerModel, tensors, eager=eager, hparams_override=config)
+            dtype, data = result["blk.0.attn_q.weight"]
+            self.assertEqual(dtype, gguf.GGMLQuantizationType.Q4_1)
+            np.testing.assert_array_equal(gguf.dequantize(data, dtype), reference)
+            np.testing.assert_array_equal(result["blk.0.attn_q_norm.weight"][1], np.full(256, 0.5))
+        with self.assertRaisesRegex(ValueError, "Cannot represent fractional"):
+            self.convert(MuseGlimmerModel, {**tensors, key + "_scale": torch.full_like(scale, 0.1)}, hparams_override=config)
+
+        config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        blocks = torch.randint(1, 80, (256, 16), dtype=torch.uint8)
+        nv = {key: packed, key + "_scale": blocks, key + "_scale_2": torch.tensor([0.5])}
+        result = self.convert(MuseGlimmerModel, nv, hparams_override=config)
+        dtype, data = result["blk.0.attn_q.weight"]
+        self.assertEqual(dtype, gguf.GGMLQuantizationType.NVFP4)
+        np.testing.assert_array_equal(data.reshape(256, 4, 36)[:, :, :4].reshape(256, 16), blocks[order].numpy())
+        np.testing.assert_array_equal(result["blk.0.attn_k_norm.weight"][1], np.ones(256))
+
+    def test_qwen4_duplicate_indexed_block_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            name = "model.layers.0.mlp.experts.0.up_proj.weight_scale_inv"
+            shard1, shard2 = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+            config = {"model_type":"qwen4exp", "architectures":["Qwen4ExpForCausalLM"], "num_hidden_layers":1,
+                      "mtp_num_hidden_layers":1, "quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}}
+            (path/"config.json").write_text(json.dumps(config), encoding="utf8")
+            (path/"model.safetensors.index.json").write_text(json.dumps({"weight_map":{name:shard1, "other":shard2}}))
+            save_file({name:torch.ones(2, 2)}, str(path/shard1))
+            save_file({name:torch.ones(2, 2), "other":torch.ones(1)}, str(path/shard2))
+            with self.assertRaisesRegex(ValueError, "Duplicate or incorrectly indexed tensor.*up_proj.weight_scale_inv"):
+                Qwen4ExpTextModel(path, gguf.LlamaFileType.GUESSED, path/"out.gguf", hparams=config)
 
     def test_mixed_compressed_fp8_block_scale(self):
         name = "model.layers.0.self_attn.q_proj.weight"

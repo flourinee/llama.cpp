@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Iterable, cast
 
 import torch
@@ -9,9 +10,20 @@ from torch import Tensor
 import gguf
 import numpy as np
 
-from .base import LazyTorchTensor, ModelBase
+from .base import LazyTorchTensor, ModelBase, TextModel
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
+
+
+def _get_qwen4_vocab_base_pre(model: TextModel, tokenizer) -> str:
+    res = TextModel.get_vocab_base_pre(model, tokenizer)
+    # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+    tokenizer_json = model.dir_model / "tokenizer.json"
+    if res == "qwen35" and tokenizer_json.is_file():
+        with open(tokenizer_json, encoding="utf-8") as f:
+            if json.load(f).get("model", {}).get("ignore_merges"):
+                res = "qwen4"
+    return res
 
 
 @ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
@@ -46,6 +58,51 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self._mtp_fc: dict[str, Tensor] = {}
         self._ple_scale: float | None = None
 
+    def _prepare_fp8_e4m3_tensors(self):
+        config = self.hparams.get("quantization_config") or {}
+        if self._preserve_fp8 and config.get("weight_block_size") == [128, 128]:
+            groups: dict[str, dict[int, np.ndarray]] = {}
+            expert_shapes: dict[str, tuple[int, ...]] = {}
+            expert_count = self.hparams.get("num_experts", 0)
+            for name in list(self.model_tensors):
+                m = re.fullmatch(r"(.+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight", name)
+                dense = name == "lm_head.weight" or name.endswith((".self_attn.o_proj.weight",
+                    ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight",
+                    ".mlp.shared_expert.gate_proj.weight"))
+                if not (m or dense):
+                    continue
+                weight = self.model_tensors[name]()
+                if weight.dtype != torch.float8_e4m3fn:
+                    continue
+                scale_name = name + "_scale_inv"
+                if scale_name not in self.model_tensors:
+                    raise ValueError(f"Missing 128x128 block scale {scale_name!r} for {name!r}")
+                if name + "_scale" in self.model_tensors:
+                    raise ValueError(f"Duplicate scales for {name!r}")
+                scale = LazyTorchTensor.to_eager(self.model_tensors.pop(scale_name)())
+                expected = tuple((dim + 127) // 128 for dim in weight.shape)
+                if weight.ndim != 2 or scale.dtype != torch.float32 or tuple(scale.shape) != expected:
+                    raise ValueError(f"Invalid block scale {scale_name!r}: expected F32 {expected}, got {scale.dtype} {tuple(scale.shape)}")
+                self._fp8_e4m3_preserved.add(name)
+                if m is None:
+                    mapped = self.map_tensor_name(name).removesuffix(".weight") + ".block_scale"
+                    self.gguf_writer.add_tensor(mapped, scale.numpy())
+                    continue
+                mapped = self.map_tensor_name(f"{m[1]}.{m[3]}.weight").removesuffix(".weight") + ".block_scale"
+                shape = tuple(weight.shape)
+                if expert_shapes.setdefault(mapped, shape) != shape:
+                    raise ValueError(f"Inconsistent expert shape for {name!r}: expected {expert_shapes[mapped]}, got {shape}")
+                entries = groups.setdefault(mapped, {})
+                expert = int(m[2])
+                if expert in entries or expert >= expert_count:
+                    raise ValueError(f"Invalid or duplicate expert index in {name!r}")
+                entries[expert] = scale.numpy()
+            for name, entries in groups.items():
+                if len(entries) != expert_count:
+                    raise ValueError(f"Incomplete FP8 expert group {name!r}: {len(entries)} of {expert_count}")
+                self.gguf_writer.add_tensor(name, np.stack([entries[e] for e in range(expert_count)]))
+        super()._prepare_fp8_e4m3_tensors()
+
     def dequant_model(self):
         # FP8 checkpoints: all n-gram shards share one scale, stored under the parent module name
         # there is no "ngram_embedding.weight", so the generic FP8 pass drops it or cannot map it
@@ -55,30 +112,106 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
                 if scale.numel() != 1:
                     raise ValueError(f"PLE scale {name!r} must be a scalar, got {scale.numel()} values")
                 self._ple_scale = float(scale[0])
+        config = self.hparams.get("quantization_config") or {}
+        if config.get("quant_method") == "compressed-tensors" and config.get("format") == "pack-quantized":
+            groups = config.get("config_groups") or {}
+            if len(groups) == 2 and self._prepare_autoround_int4(list(groups.values())):
+                return
         super().dequant_model()
+
+    @staticmethod
+    def _pack_int4(name: str, weight: Tensor, scale: Tensor, group_size: int) -> Tensor:
+        d = scale.float()
+        if not torch.isfinite(d).all() or not torch.equal(d, d.half().float()):
+            raise ValueError(f"Cannot preserve INT4 scales as FP16 for {name!r}")
+        # Each little-endian word holds eight consecutive codes. Q4_0 pairs codes 16 apart.
+        pairs = weight.contiguous().view(torch.uint8).reshape(weight.shape[0], -1, 16)
+        lo, hi = pairs.chunk(2, dim=-1)
+        even = (lo & 15) | (hi << 4)
+        odd = (lo >> 4) | (hi & 0xf0)
+        qs = torch.stack((even, odd), dim=-1).flatten(2)
+        scales = d.half().repeat_interleave(group_size // 32, dim=1).unsqueeze(-1).view(torch.uint8)
+        return torch.cat((scales, qs), dim=-1).flatten(1)
+
+    def _prepare_autoround_int4(self, groups: list[dict]) -> bool:
+        sizes = {}
+        for group in groups:
+            w = group.get("weights") or {}
+            if (group.get("format") != "pack-quantized" or w.get("type") != "int" or w.get("num_bits") != 4
+                    or w.get("strategy") != "group" or not w.get("symmetric") or w.get("group_size") not in (32, 128)):
+                return False
+            sizes[tuple(group["targets"])] = w["group_size"]
+        trunk = sizes.get(("Linear",))
+        mtp = sizes.get((r"re:^mtp\..*\.experts\..*",))
+        if not trunk or not mtp:
+            return False
+
+        # MTP names already refer to the appended layers after filter_tensors.
+        for source, packed in self._source_tensor_names.items():
+            if packed is None or not packed.endswith(".weight_packed"):
+                continue
+            name = packed.removesuffix("_packed")
+            size = mtp if source.startswith("mtp.") and ".experts." in source else trunk
+            if name in self.model_tensors or name + "_zero_point" in self.model_tensors:
+                raise ValueError(f"Conflicting INT4 weight or zero point for {name!r}")
+            if name + "_shape" not in self.model_tensors or name + "_scale" not in self.model_tensors:
+                raise ValueError(f"Missing INT4 shape or scale for {name!r}")
+            shape = LazyTorchTensor.to_eager(self.model_tensors.pop(name + "_shape")())
+            w = self.model_tensors.pop(packed)()
+            s = self.model_tensors.pop(name + "_scale")()
+            if shape.dtype not in (torch.int32, torch.int64) or shape.shape != (2,):
+                raise ValueError(f"Invalid INT4 shape tensor for {name!r}")
+            rows, cols = shape.tolist()
+            if (rows <= 0 or cols <= 0 or cols % size or w.dtype != torch.int32 or w.shape != (rows, cols // 8)
+                    or s.dtype not in (torch.float16, torch.bfloat16, torch.float32) or s.shape != (rows, cols // size)):
+                raise ValueError(f"Invalid INT4 layout for {name!r}: shape {rows} x {cols}, group size {size}")
+
+            if not self._preserve_fp8:
+                def decode(w=w, s=s, size=size):
+                    codes = torch.stack([(w >> shift) & 15 for shift in range(0, 32, 4)], dim=-1)
+                    return ((codes.reshape(*s.shape, size) - 8) * s.float().unsqueeze(-1)).flatten(1)
+                self.model_tensors[name] = decode
+                continue
+
+            data = LazyTorchTensor(
+                meta=torch.empty((rows, cols // 32 * 18), dtype=torch.uint8, device="meta"),
+                args=(name, w, s, size), func=self._pack_int4,
+            ) if self.lazy else self._pack_int4(name, w, s, size)
+            bid = next((int(part) for part in name.split(".") if part.isdecimal()), None)
+            if name.endswith(".linear_attn.out_proj.weight"):
+                # Permute whole blocks along the packed input dimension.
+                nk = self.hparams["linear_num_key_heads"]
+                nv = self.hparams["linear_num_value_heads"]
+                hd = self.hparams["linear_value_head_dim"]
+                if hd % 32 or cols != nv * hd or nv % nk:
+                    raise ValueError(f"Cannot permute packed V heads for {name!r}")
+                if self._hadamard_folds_tensor(name):
+                    self._hadamard_gdn_v_grouped = True
+                elif nv != nk:
+                    data = self._reorder_v_heads(data, 1, nk, nv // nk, hd // 32 * 18)
+                outputs = [(self.map_tensor_name(name), data)]
+            else:
+                outputs = self.modify_tensors(data, name, bid)
+            for mapped, tensor in outputs:
+                if not self.ple_only:
+                    self.gguf_writer.add_tensor(mapped, tensor.numpy(), raw_dtype=gguf.GGMLQuantizationType.Q4_0)
+        return True
 
     def set_vocab(self):
         # no tokenizer.json at the root: load the one in tokenizer-compat/
         compat = self.dir_model / "tokenizer-compat"
         if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
-            super().set_vocab()
+            TextModel.set_vocab(self)
             return
         dir_model = self.dir_model
         self.dir_model = compat
         try:
-            super().set_vocab()
+            TextModel.set_vocab(self)
         finally:
             self.dir_model = dir_model
 
     def get_vocab_base_pre(self, tokenizer) -> str:
-        res = super().get_vocab_base_pre(tokenizer)
-        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
-        tokenizer_json = self.dir_model / "tokenizer.json"
-        if res == "qwen35" and tokenizer_json.is_file():
-            with open(tokenizer_json, encoding="utf-8") as f:
-                if json.load(f).get("model", {}).get("ignore_merges"):
-                    res = "qwen4"
-        return res
+        return _get_qwen4_vocab_base_pre(self, tokenizer)
 
     def _has_fp8_source_scale(self, name: str) -> bool:
         if ".ngram_embedding.shard_" in name:
@@ -276,6 +409,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     def prepare_tensors(self):
         super().prepare_tensors()
+        if self._preserve_fp8 and any(t.dtype == gguf.GGMLQuantizationType.Q4_0 for shard in self.gguf_writer.tensors for t in shard.values()):
+            self.ftype = gguf.LlamaFileType.MOSTLY_Q4_0
         if self._mtp_fc:
             raise ValueError(f"MTP projection missing its other half: {sorted(self._mtp_fc)}")
         n_parts = self.hparams.get("split_ngram_parts", 0)

@@ -410,6 +410,7 @@ struct completion_token_output {
 };
 
 struct server_task_result_cmpl_final : server_task_result {
+    json moe_cache = json::array();
     common_chat_input content;
     llama_tokens tokens;
 

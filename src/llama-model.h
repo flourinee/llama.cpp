@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstring>
+
 #include "llama.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
+#include "llama-moe-cache.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
@@ -759,6 +762,14 @@ using llama_hadamard_rotations = std::unordered_map<const ggml_tensor *, llama_h
 
 // ".scale" / ".input_scale" tensors of the matmul weights, keyed by weight
 struct llama_weight_scales {
+    static bool is_block(const ggml_tensor * s) {
+        if (!s) {
+            return false;
+        }
+        const char * suffix = strrchr(ggml_get_name(s), '.');
+        return suffix && strcmp(suffix, ".block_scale") == 0;
+    }
+
     std::unordered_map<const ggml_tensor *, ggml_tensor *> scale;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> input_scale;
 
@@ -815,6 +826,7 @@ struct llama_rope_params {
 };
 
 struct llama_model {
+    llama_moe_cache_config moe_cache_config;
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

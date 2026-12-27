@@ -9,10 +9,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -445,8 +448,8 @@ struct llama_moe_cache::impl {
                     const ggml_tensor * s = scales[ip][k];
                     if (s != nullptr) {
                         GGML_ASSERT(s->type == GGML_TYPE_F32 && ggml_is_contiguous(s));
-                        if (ggml_nelements(s) > 1) {
-                            GGML_ASSERT((s->ne[0] == experts[ip]->ne[2] && s->ne[1] == 1) ||
+                        if (ggml_nelements(s) > 1 || llama_weight_scales::is_block(s)) {
+                            GGML_ASSERT(llama_weight_scales::is_block(s) || (s->ne[0] == experts[ip]->ne[2] && s->ne[1] == 1) ||
                                         (s->ne[0] == experts[ip]->ne[1] && s->ne[1] == experts[ip]->ne[2]));
                             scale_rows[ip][k] = ggml_nelements(s)/experts[ip]->ne[2];
                         } else {
@@ -638,8 +641,13 @@ struct llama_moe_cache::impl {
                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
                         }
                         const int64_t rows = g.scale_rows[ip][k];
-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        if (llama_weight_scales::is_block(scale)) {
+                            bound[k] = ggml_view_3d(ctx, scale_bank, scale->ne[0], scale->ne[1], g.n_slots + n_zero,
+                                    scale->nb[1], rows*sizeof(float), 0);
+                        } else {
+                            bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+                                ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        }
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
@@ -1024,7 +1032,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
         ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-        if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
+        auto * mm = llama_weight_scales::is_block(g.get_weight_scale(w)) ?
+            ggml_mul_mat_fp8_block(ctx0, experts, b, w_s, selected_experts) :
+            ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s);
+        if (!ggml_backend_supports_op(pimpl->backend(il), mm)) {
             return {};
         }
     }
@@ -1098,4 +1109,632 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
     }
     return res;
+}
+
+static size_t moe_add(size_t a, size_t b) {
+    if (b > SIZE_MAX - a) {
+        throw std::runtime_error("MoE cache size overflow");
+    }
+    return a + b;
+}
+
+static size_t moe_mul(size_t a, size_t b) {
+    if (a && b > SIZE_MAX / a) {
+        throw std::runtime_error("MoE cache size overflow");
+    }
+    return a * b;
+}
+
+static size_t moe_mib(int64_t value) {
+    if (value < 0 || uint64_t(value) > SIZE_MAX / (1024 * 1024)) {
+        throw std::runtime_error("MoE cache budget is too large");
+    }
+    return size_t(value) * 1024 * 1024;
+}
+
+llama_moe_cache_config::llama_moe_cache_config(const llama_model_kv_override * overrides) {
+    const std::string prefix = "llama.cpp.moe_cache.";
+    for (auto * p = overrides; p && p->key[0]; ++p) {
+        const std::string key(p->key);
+        if (key.compare(0, prefix.size(), prefix) != 0) {
+            continue;
+        }
+        if (p->tag != LLAMA_KV_OVERRIDE_TYPE_INT || p->val_i64 < 0) {
+            throw std::runtime_error("MoE cache overrides must be non-negative integers");
+        }
+        const auto name = key.substr(prefix.size());
+        if (name == "pin_mib") {
+            pin_bytes = moe_mib(p->val_i64);
+        } else if (name == "prefill_double" || name == "trace" || name == "reuse") {
+            if (p->val_i64 > 1) {
+                throw std::runtime_error("MoE cache switches must be 0 or 1");
+            }
+            (name == "trace" ? trace : name == "reuse" ? reuse : prefill_double) = p->val_i64 != 0;
+        } else {
+            if (name.compare(0, 4, "CUDA") != 0 || name.size() == 4 || name.find_first_not_of("0123456789", 4) != std::string::npos) {
+                throw std::runtime_error("MoE cache devices must use CUDA device names");
+            }
+            if (p->val_i64) {
+                device_bytes[name] = moe_mib(p->val_i64);
+            } else {
+                device_bytes.erase(name);
+            }
+        }
+    }
+}
+
+size_t llama_moe_cache_config::budget(ggml_backend_dev_t device) const {
+    if (!device) {
+        return 0;
+    }
+    const auto it = device_bytes.find(ggml_backend_dev_name(device));
+    return it == device_bytes.end() ? 0 : it->second;
+}
+
+struct llama_moe_cache_t10::impl {
+    struct layer;
+
+    struct device_state {
+        ggml_backend_t compute = nullptr;
+        ggml_backend_ptr copy;
+        ggml_backend_buffer_ptr staging;
+        ggml_backend_event_ptr staging_done;
+        llama_moe_cache_stats stats;
+        void (*unregister_host)(void *) = nullptr;
+        std::vector<void *> registrations;
+    };
+
+    struct slot {
+        int layer = -1;
+        int expert = -1;
+        uint64_t age = 0;
+    };
+
+    struct group {
+        device_state * device = nullptr;
+        std::vector<int> layers;
+        std::vector<ggml_tensor *> banks;
+        std::vector<size_t> expert_bytes;
+        size_t bytes = 0;
+        size_t total_experts = 0;
+        size_t max_experts = 0;
+        size_t n_slots = 0;
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buffer;
+        std::vector<slot> slots;
+        uint64_t clock = 0;
+        std::array<int, 2> prefetched = {{-1, -1}};
+        std::array<ggml_backend_event_ptr, 2> ready;
+    };
+
+    struct layer {
+        int id = -1;
+        int index = 0;
+        group * pool = nullptr;
+        std::vector<ggml_tensor *> sources;
+        std::vector<bool> pinned;
+        std::vector<int32_t> mapping;
+    };
+
+    const llama_model & model;
+    bool no_alloc;
+    std::map<ggml_backend_dev_t, device_state> devices;
+    std::vector<std::unique_ptr<group>> groups;
+    std::map<int, layer> layers;
+    std::map<const ggml_tensor *, std::pair<int, size_t>> weights;
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> active;
+
+    explicit impl(const llama_model & model) : model(model), no_alloc(model.no_alloc()) {}
+
+    ~impl() {
+        for (auto & d : devices) {
+            if (d.second.compute) {
+                ggml_backend_synchronize(d.second.compute);
+            }
+            if (d.second.copy) {
+                ggml_backend_synchronize(d.second.copy.get());
+            }
+            for (auto * ptr : d.second.registrations) {
+                d.second.unregister_host(ptr);
+            }
+        }
+    }
+
+    void evict(group & g, size_t s) {
+        auto & old = g.slots[s];
+        if (old.layer >= 0) {
+            layers.at(old.layer).mapping.at(old.expert) = -1;
+        }
+        old = {};
+    }
+
+    void copy_expert(layer & l, int expert, size_t s) {
+        auto & g = *l.pool;
+        auto & d = *g.device;
+        for (size_t b = 0; b < l.sources.size(); ++b) {
+            const auto * source = l.sources[b];
+            const size_t bytes = g.expert_bytes[b];
+            const auto * src = (const uint8_t *) source->data + size_t(expert) * bytes;
+            if (l.pinned[b]) {
+                ggml_backend_tensor_set_async(d.copy.get(), g.banks[b], src, s * bytes, bytes);
+                d.stats.h2d_bytes += bytes;
+                continue;
+            }
+            const size_t staging_size = ggml_backend_buffer_get_size(d.staging.get());
+            for (size_t offset = 0; offset < bytes; ) {
+                const size_t n = std::min(bytes - offset, staging_size);
+                ggml_backend_event_synchronize(d.staging_done.get());
+                void * host = ggml_backend_buffer_get_base(d.staging.get());
+                memcpy(host, src + offset, n);
+                ggml_backend_tensor_set_async(d.copy.get(), g.banks[b], host, s * bytes + offset, n);
+                ggml_backend_event_record(d.staging_done.get(), d.copy.get());
+                offset += n;
+            }
+            d.stats.h2d_bytes += bytes;
+        }
+    }
+
+    void prefetch(layer & l) {
+        auto & g = *l.pool;
+        const int half = l.index % 2;
+        if (g.prefetched[half] == l.id) {
+            return;
+        }
+        const size_t start = half * g.max_experts;
+        for (size_t e = 0; e < g.max_experts; ++e) {
+            evict(g, start + e);
+        }
+        for (size_t e = 0; e < l.mapping.size(); ++e) {
+            copy_expert(l, int(e), start + e);
+        }
+        g.device->stats.prefill_h2d_bytes += l.mapping.size() * g.bytes;
+        ggml_backend_event_record(g.ready[half].get(), g.device->copy.get());
+        g.prefetched[half] = l.id;
+    }
+
+    void ensure(layer & l, ggml_tensor * tensor) {
+        auto & g = *l.pool;
+        auto & d = *g.device;
+        if (tensor->type != GGML_TYPE_I32 || !ggml_is_contiguous(tensor) || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            throw std::runtime_error("invalid MoE cache routing tensor");
+        }
+        ids.resize(ggml_nelements(tensor));
+        ggml_backend_tensor_get(tensor, ids.data(), 0, ggml_nbytes(tensor));
+        active.assign(l.mapping.size(), 0);
+        for (auto id : ids) {
+            if (id < 0 || size_t(id) >= active.size()) {
+                throw std::runtime_error("MoE cache expert index out of range");
+            }
+            active[id] = 1;
+        }
+        const auto start = ggml_time_us();
+        if (model.moe_cache_config.prefill_double && tensor->ne[1] >= 32) {
+            const bool hit = g.prefetched[l.index % 2] == l.id;
+            prefetch(l);
+            const int half = l.index % 2;
+            ggml_backend_event_wait(d.compute, g.ready[half].get());
+            for (auto & id : ids) {
+                id += half * int(g.max_experts);
+            }
+            for (auto used : active) {
+                d.stats.requests += used;
+                d.stats.hits += hit ? used : 0;
+                d.stats.misses += hit ? 0 : used;
+                d.stats.miss_bytes += hit ? 0 : used * g.bytes;
+            }
+            if (size_t(l.index + 1) < g.layers.size()) {
+                prefetch(layers.at(g.layers[l.index + 1]));
+            }
+        } else {
+            if (g.prefetched[0] >= 0 || g.prefetched[1] >= 0) {
+                ggml_backend_synchronize(d.copy.get());
+                for (size_t s = 0; s < std::min(g.slots.size(), 2 * g.max_experts); ++s) {
+                    evict(g, s);
+                }
+                g.prefetched = {{-1, -1}};
+            }
+            if (!model.moe_cache_config.reuse) {
+                for (size_t s = 0; s < g.slots.size(); ++s) {
+                    evict(g, s);
+                }
+            }
+            ++g.clock;
+            for (size_t e = 0; e < active.size(); ++e) {
+                if (!active[e]) {
+                    continue;
+                }
+                ++d.stats.requests;
+                if (l.mapping[e] >= 0) {
+                    ++d.stats.hits;
+                    g.slots[l.mapping[e]].age = g.clock;
+                }
+            }
+            for (size_t e = 0; e < active.size(); ++e) {
+                if (!active[e] || l.mapping[e] >= 0) {
+                    continue;
+                }
+                size_t victim = g.slots.size();
+                for (size_t s = 0; s < g.slots.size(); ++s) {
+                    if (g.slots[s].age == g.clock) {
+                        continue;
+                    }
+                    if (victim == g.slots.size() || g.slots[s].layer < 0 || g.slots[s].age < g.slots[victim].age) {
+                        victim = s;
+                        if (g.slots[s].layer < 0) {
+                            break;
+                        }
+                    }
+                }
+                if (victim == g.slots.size()) {
+                    throw std::runtime_error("MoE cache cannot hold this batch's experts");
+                }
+                evict(g, victim);
+                copy_expert(l, int(e), victim);
+                l.mapping[e] = int32_t(victim);
+                g.slots[victim] = {l.id, int(e), g.clock};
+                ++d.stats.misses;
+                d.stats.miss_bytes += g.bytes;
+                if (tensor->ne[1] == 1) {
+                    d.stats.decode_miss_bytes += g.bytes;
+                }
+            }
+            ggml_backend_event_record(g.ready[0].get(), d.copy.get());
+            ggml_backend_event_wait(d.compute, g.ready[0].get());
+            for (auto & id : ids) {
+                id = l.mapping[id];
+            }
+        }
+        ggml_backend_tensor_set_async(d.compute, tensor, ids.data(), 0, ggml_nbytes(tensor));
+        ggml_backend_synchronize(d.compute);
+        d.stats.copy_wait_us += ggml_time_us() - start;
+    }
+};
+
+llama_moe_cache_t10::llama_moe_cache_t10(const llama_model & model, const std::vector<ggml_backend_ptr> & backends) : pimpl(new impl(model)) {
+    auto & p = *pimpl;
+    for (const auto & entry : model.moe_cache_config.device_bytes) {
+        const bool selected = std::any_of(model.devices.begin(), model.devices.end(), [&](const llama_device & d) {
+            return entry.first == ggml_backend_dev_name(d.dev);
+        });
+        if (!selected) {
+            throw std::runtime_error("MoE cache device is not selected: " + entry.first);
+        }
+    }
+    if (!model.moe_cache_config.reuse && model.moe_cache_config.prefill_double) {
+        throw std::runtime_error("MoE cache policy none requires demand prefill");
+    }
+    std::map<std::string, impl::group *> by_layout;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        auto dev = model.dev_layer(int(il));
+        if (!p.no_alloc && !model.moe_cache_config.device_bytes.empty() &&
+                (model.layers[il].ffn_up_exps || model.layers[il].ffn_gate_up_exps) &&
+                std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) != "CUDA") {
+            throw std::runtime_error("MoE cache requires every expert layer on CUDA; use -ngl all");
+        }
+        if (!model.moe_cache_config.budget(dev)) {
+            continue;
+        }
+        const auto & ml = model.layers[il];
+        const std::array<ggml_tensor *, 4> candidates = {{ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_gate_up_exps, ml.ffn_down_exps}};
+        std::vector<ggml_tensor *> sources;
+        std::ostringstream key;
+        key << ggml_backend_dev_name(dev);
+        size_t bytes = 0;
+        int64_t experts = 0;
+        for (size_t role = 0; role < candidates.size(); ++role) {
+            auto * w = candidates[role];
+            if (!w) {
+                continue;
+            }
+            if (!ggml_backend_buffer_is_host(w->buffer) || !ggml_is_contiguous(w) || w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] != 1 || w->ne[2] > INT32_MAX || w->nb[2] == 0) {
+                throw std::runtime_error("MoE cache needs contiguous expert weights in host memory");
+            }
+            if (ggml_nbytes(w) != moe_mul(w->nb[2], size_t(w->ne[2]))) {
+                throw std::runtime_error("MoE cache expert stride does not match its tensor size");
+            }
+            if (experts && experts != w->ne[2]) {
+                throw std::runtime_error("MoE cache expert counts do not match");
+            }
+            experts = w->ne[2];
+            bytes = moe_add(bytes, w->nb[2]);
+            key << ':' << role << ':' << int(w->type) << ':' << w->ne[0] << ':' << w->ne[1];
+            sources.push_back(w);
+            auto * scale = model.w_scales.get(w);
+            if (llama_weight_scales::is_block(scale)) {
+                if (!ggml_backend_buffer_is_host(scale->buffer) || !ggml_is_contiguous(scale)) {
+                    throw std::runtime_error(format("MoE block scales must be contiguous host weights: %s", scale->name));
+                }
+                bytes = moe_add(bytes, scale->nb[2]);
+                key << ":block_scale:" << scale->ne[0] << ':' << scale->ne[1];
+                sources.push_back(scale);
+            } else if (w->type == GGML_TYPE_NVFP4) {
+                for (auto * s : {scale, model.w_scales.get_input(w)}) {
+                    if (!s || ggml_is_scalar(s)) {
+                        continue;
+                    }
+                    if (s->type != GGML_TYPE_F32 || !ggml_is_vector(s) || s->ne[0] != experts ||
+                            !ggml_is_contiguous(s) || !ggml_backend_buffer_is_host(s->buffer)) {
+                        throw std::runtime_error(format("Invalid NVFP4 expert scale: %s", s->name));
+                    }
+                    bytes = moe_add(bytes, sizeof(float));
+                    key << (s == scale ? ":scale" : ":input_scale");
+                    sources.push_back(s);
+                }
+            }
+        }
+        if (sources.empty()) {
+            continue;
+        }
+        auto & d = p.devices[dev];
+        if (!d.compute) {
+            for (const auto & b : backends) {
+                if (ggml_backend_get_device(b.get()) == dev) {
+                    d.compute = b.get();
+                }
+            }
+            if (!d.compute || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) != "CUDA") {
+                throw std::runtime_error("MoE cache requires the layer's CUDA backend");
+            }
+            d.stats.device = ggml_backend_dev_name(dev);
+        }
+        auto & found = by_layout[key.str()];
+        if (!found) {
+            p.groups.emplace_back(new impl::group);
+            found = p.groups.back().get();
+            found->device = &d;
+            found->bytes = bytes;
+            for (auto * w : sources) {
+                found->expert_bytes.push_back(ggml_nbytes(w) / size_t(experts));
+            }
+        }
+        auto & g = *found;
+        auto & l = p.layers[int(il)];
+        l.id = int(il);
+        l.index = int(g.layers.size());
+        l.pool = &g;
+        l.sources = std::move(sources);
+        l.pinned.assign(l.sources.size(), false);
+        l.mapping.assign(size_t(experts), -1);
+        g.layers.push_back(l.id);
+        g.total_experts = moe_add(g.total_experts, size_t(experts));
+        g.max_experts = std::max(g.max_experts, size_t(experts));
+        d.stats.host_bytes = moe_add(d.stats.host_bytes, moe_mul(size_t(experts), bytes));
+        for (size_t i = 0; i < l.sources.size(); ++i) {
+            p.weights[l.sources[i]] = {l.id, i};
+        }
+    }
+    for (auto & item : p.devices) {
+        auto dev = item.first;
+        auto & d = item.second;
+        size_t minimum = 0;
+        size_t full = 0;
+        const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
+        for (auto & gp : p.groups) {
+            auto & g = *gp;
+            if (g.device != &d) {
+                continue;
+            }
+            g.n_slots = moe_mul(g.max_experts, model.moe_cache_config.prefill_double ? 2 : 1);
+            if (g.n_slots > INT32_MAX || g.total_experts > INT32_MAX) {
+                throw std::runtime_error("MoE cache has too many slots");
+            }
+            minimum = moe_add(minimum, moe_mul(g.n_slots, g.bytes));
+            minimum = moe_add(minimum, moe_mul(g.expert_bytes.size(), alignment + 1024));
+            full = moe_add(full, moe_mul(std::max(g.n_slots, g.total_experts), g.bytes));
+        }
+        const size_t budget = model.moe_cache_config.budget(dev);
+        if (budget < minimum) {
+            throw std::runtime_error(d.stats.device + " MoE cache needs at least " + std::to_string(minimum / 1048576 + (minimum % 1048576 != 0)) + " MiB for its expert layouts");
+        }
+        size_t remaining = budget - minimum;
+        for (auto & gp : p.groups) {
+            auto & g = *gp;
+            if (g.device != &d) {
+                continue;
+            }
+            const size_t need = moe_mul(std::max(g.n_slots, g.total_experts), g.bytes);
+            const size_t share = size_t((long double)(budget - minimum) * need / full);
+            const size_t extra = std::min({remaining / g.bytes, share / g.bytes, std::max(g.n_slots, g.total_experts) - g.n_slots});
+            g.n_slots += extra;
+            remaining -= extra * g.bytes;
+            g.ctx.reset(ggml_init({moe_mul(g.expert_bytes.size(), ggml_tensor_overhead()), nullptr, true}));
+            if (!g.ctx) {
+                throw std::runtime_error("failed to allocate MoE cache metadata");
+            }
+            const auto & l = p.layers.at(g.layers.front());
+            for (size_t i = 0; i < l.sources.size(); ++i) {
+                const auto * w = l.sources[i];
+                // MUL_MAT_ID indexes the two NVFP4 scale vectors by the same slots as the weights.
+                auto * bank = ggml_is_vector(w) && l.mapping.size() > 1
+                    ? ggml_new_tensor_1d(g.ctx.get(), w->type, int64_t(g.n_slots))
+                    : ggml_new_tensor_3d(g.ctx.get(), w->type, w->ne[0], w->ne[1], int64_t(g.n_slots));
+                ggml_format_name(bank, "moe_cache_%d_%zu", l.id, i);
+                g.banks.push_back(bank);
+            }
+            auto buft = ggml_backend_dev_buffer_type(dev);
+            const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(g.ctx.get(), buft);
+            d.stats.cache_bytes = moe_add(d.stats.cache_bytes, size);
+            if (model.moe_cache_config.prefill_double) {
+                d.stats.prefill_bytes = moe_add(d.stats.prefill_bytes, moe_mul(2 * g.max_experts, g.bytes));
+            }
+            if (d.stats.cache_bytes > budget) {
+                throw std::runtime_error("MoE cache padding exceeds its device budget");
+            }
+            if (p.no_alloc) {
+                g.buffer.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+                for (auto * w : g.banks) {
+                    w->buffer = g.buffer.get();
+                }
+            } else {
+                g.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(g.ctx.get(), buft));
+            }
+            if (!g.buffer) {
+                throw std::runtime_error("failed to allocate GPU expert cache");
+            }
+            ggml_backend_buffer_set_usage(g.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (!p.no_alloc) {
+                ggml_backend_buffer_clear(g.buffer.get(), 0);
+                g.slots.resize(g.n_slots);
+                for (auto & ready : g.ready) {
+                    ready.reset(ggml_backend_event_new(dev));
+                    if (!ready) {
+                        throw std::runtime_error("MoE cache requires CUDA events");
+                    }
+                }
+            }
+        }
+        d.stats.staging_bytes = 4 * 1024 * 1024;
+        if (!p.no_alloc) {
+            d.copy.reset(ggml_backend_dev_init(dev, nullptr));
+            auto host = ggml_backend_dev_host_buffer_type(dev);
+            d.staging.reset(host ? ggml_backend_buft_alloc_buffer(host, d.stats.staging_bytes) : nullptr);
+            d.staging_done.reset(ggml_backend_event_new(dev));
+            if (!d.copy || !d.staging || !d.staging_done || ggml_backend_buffer_get_type(d.staging.get()) != host) {
+                throw std::runtime_error("failed to allocate MoE pinned staging buffer");
+            }
+            ggml_backend_event_record(d.staging_done.get(), d.copy.get());
+            auto reg = ggml_backend_dev_backend_reg(dev);
+            auto register_host = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer_explicit");
+            d.unregister_host = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer_explicit");
+            if (register_host && d.unregister_host) {
+                for (auto & item_layer : p.layers) {
+                    auto & l = item_layer.second;
+                    if (l.pool->device != &d) {
+                        continue;
+                    }
+                    for (size_t b = 0; b < l.sources.size(); ++b) {
+                        auto * w = l.sources[b];
+                        const size_t bytes = ggml_nbytes(w);
+                        if (bytes <= model.moe_cache_config.pin_bytes - d.stats.pinned_bytes) {
+                            d.registrations.push_back(w->data);
+                            if (register_host(w->data, bytes)) {
+                                l.pinned[b] = true;
+                                d.stats.pinned_bytes += bytes;
+                            } else {
+                                d.registrations.pop_back();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!p.no_alloc && !model.moe_cache_config.device_bytes.empty() && p.layers.empty()) {
+        throw std::runtime_error("MoE cache devices have no supported expert layers");
+    }
+}
+
+llama_moe_cache_t10::~llama_moe_cache_t10() = default;
+
+int llama_moe_cache_t10::layer_for(const ggml_tensor * weight) const {
+    const auto it = pimpl->weights.find(weight);
+    return it == pimpl->weights.end() ? -1 : it->second.first;
+}
+
+ggml_tensor * llama_moe_cache_t10::weight_for(const ggml_tensor * weight) const {
+    const auto & entry = pimpl->weights.at(weight);
+    return pimpl->layers.at(entry.first).pool->banks.at(entry.second);
+}
+
+ggml_backend_t llama_moe_cache_t10::backend_for(int layer) const {
+    return pimpl->layers.at(layer).pool->device->compute;
+}
+
+bool llama_moe_cache_t10::owns(const ggml_tensor * tensor) const {
+    return strncmp(tensor->name, "moe_cache_ids-", 14) == 0 || (pimpl->model.moe_cache_config.trace && strncmp(tensor->name, "ffn_moe_topk-", 13) == 0);
+}
+
+bool llama_moe_cache_t10::evaluate(ggml_tensor * tensor, bool ask) {
+    if (ask) {
+        return owns(tensor);
+    }
+    if (strncmp(tensor->name, "ffn_moe_topk-", 13) == 0) {
+        if (tensor->type != GGML_TYPE_I32 || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            throw std::runtime_error("invalid MoE trace tensor");
+        }
+        std::vector<uint8_t> raw(ggml_nbytes(tensor));
+        ggml_backend_tensor_get(tensor, raw.data(), 0, raw.size());
+        std::ostringstream row;
+        row << "LLAMA_MOE_ROUTE {\"layer\":" << std::stoi(tensor->name + 13) << ",\"tokens\":" << tensor->ne[1] << ",\"ids\":[";
+        for (int64_t t = 0; t < tensor->ne[1]; ++t) {
+            for (int64_t k = 0; k < tensor->ne[0]; ++k) {
+                int32_t id;
+                memcpy(&id, raw.data() + t * tensor->nb[1] + k * tensor->nb[0], sizeof(id));
+                row << (t || k ? "," : "") << id;
+            }
+        }
+        row << "]}\n";
+        LLAMA_LOG_INFO("%s", row.str().c_str());
+        return true;
+    }
+    const int layer = std::stoi(tensor->name + 14);
+    pimpl->ensure(pimpl->layers.at(layer), tensor);
+    return true;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache_t10::memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, size_t> result;
+    for (const auto & d : pimpl->devices) {
+        result[ggml_backend_dev_buffer_type(d.first)] += d.second.stats.cache_bytes;
+        result[ggml_backend_cpu_buffer_type()] += d.second.stats.staging_bytes;
+    }
+    return result;
+}
+
+std::vector<llama_moe_cache_stats> llama_moe_cache_t10::stats() const {
+    std::vector<llama_moe_cache_stats> result;
+    for (const auto & d : pimpl->devices) {
+        result.push_back(d.second.stats);
+    }
+    return result;
+}
+
+void llama_moe_cache_t10::print_stats() const {
+    for (const auto & s : stats()) {
+        LLAMA_LOG_INFO("LLAMA_MOE_CACHE {\"device\":\"%s\",\"cache_bytes\":%" PRIu64 ",\"prefill_bytes\":%" PRIu64 ",\"host_bytes\":%" PRIu64 ",\"pinned_bytes\":%" PRIu64 ",\"staging_bytes\":%" PRIu64 ",\"requests\":%" PRIu64 ",\"hits\":%" PRIu64 ",\"misses\":%" PRIu64 ",\"miss_bytes\":%" PRIu64 ",\"h2d_bytes\":%" PRIu64 ",\"copy_wait_us\":%" PRIu64 ",\"decode_miss_bytes\":%" PRIu64 ",\"prefill_h2d_bytes\":%" PRIu64 "}\n", s.device.c_str(), s.cache_bytes, s.prefill_bytes, s.host_bytes, s.pinned_bytes, s.staging_bytes, s.requests, s.hits, s.misses, s.miss_bytes, s.h2d_bytes, s.copy_wait_us, s.decode_miss_bytes, s.prefill_h2d_bytes);
+    }
+}
+
+bool llama_moe_cache_t10::empty() const {
+    return pimpl->layers.empty();
+}
+
+void llama_moe_cache_t10::validate_graph(ggml_cgraph * graph, ggml_backend_sched_t sched) const {
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * node = ggml_graph_node(graph, i);
+        for (auto * src : node->src) {
+            if (src && layer_for(src->view_src ? src->view_src : src) >= 0) {
+                throw std::runtime_error("expert graph bypassed the MoE cache: " + std::string(src->name));
+            }
+        }
+        if (node->op != GGML_OP_MUL_MAT_ID && !(node->op == GGML_OP_MUL_MAT_FP8_BLOCK && node->src[3])) {
+            continue;
+        }
+        if (!sched) {
+            continue;
+        }
+        auto backend = ggml_backend_sched_get_tensor_backend(sched, node);
+        if (!pimpl->no_alloc && (!backend || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)))) != "CUDA")) {
+            throw std::runtime_error("expert matrix multiplication was not assigned to CUDA: " + std::string(node->name));
+        }
+        for (const auto & gp : pimpl->groups) {
+            if (std::find(gp->banks.begin(), gp->banks.end(), node->src[0]) != gp->banks.end() && backend != gp->device->compute) {
+                throw std::runtime_error("cached expert matrix multiplication moved to another backend");
+            }
+        }
+    }
+}
+
+void llama_moe_cache_t10::invalidate() {
+    for (auto & d : pimpl->devices) {
+        ggml_backend_synchronize(d.second.compute);
+        ggml_backend_synchronize(d.second.copy.get());
+    }
+    for (auto & gp : pimpl->groups) {
+        for (size_t s = 0; s < gp->slots.size(); ++s) {
+            pimpl->evict(*gp, s);
+        }
+        gp->prefetched = {{-1, -1}};
+    }
 }

@@ -434,6 +434,7 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+        GGML_OP_MUL_MAT_FP8_BLOCK,
 
         GGML_OP_COUNT,
     };
@@ -1350,6 +1351,11 @@ extern "C" {
     // indirect matrix multiplication with optional quantization scales
     // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
     // scale_b:  F32, [1] or [n_as], selected by ids
+    // E4M3 W8A16 with one multiplier per 128x128 weight block and optional expert IDs.
+    GGML_API struct ggml_tensor * ggml_mul_mat_fp8_block(
+            struct ggml_context * ctx, struct ggml_tensor * w, struct ggml_tensor * x,
+            struct ggml_tensor * scales, struct ggml_tensor * ids);
+
     GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,

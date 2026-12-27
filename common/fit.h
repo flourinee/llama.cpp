@@ -5,6 +5,7 @@
 
 #include <string>
 #include <vector>
+#include <map>
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
@@ -13,7 +14,7 @@ enum common_params_fit_status {
 };
 
 // a second model that shares the devices of the main model, e.g. a draft model
-//   - its context follows the context of the main model, so its memory is measured again whenever that context changes
+//   - its context and inherited split follow the main model; measure again when either changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
 struct common_fit_extra_model {
     std::vector<std::string> paths_model;
@@ -22,11 +23,21 @@ struct common_fit_extra_model {
     bool shares_model;
 };
 
+struct common_fit_layer_memory {
+    size_t model = 0;
+    size_t context = 0;
+    size_t extra_context = 0;
+};
+
+struct common_fit_report {
+    std::string error;
+    std::vector<common_fit_layer_memory> layers;
+};
+
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
-//   - returns true if the parameters could be successfully modified to fit device memory
+//   - returns SUCCESS if the parameters fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
-//   - only parameters that have the same value as in llama_default_model_params are modified
-//     with the exception of the context size which is modified if and only if equal to 0
+//   - legacy modifies unset parameters; balanced keeps context and cache types and requires full GPU placement
 common_params_fit_status common_fit_params(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
@@ -35,8 +46,11 @@ common_params_fit_status common_fit_params(
    llama_model_tensor_buft_override * tensor_buft_overrides, // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
-                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+      const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                     ggml_log_level   log_level,
+                        const char * policy = "legacy",
+    const std::map<ggml_backend_dev_t, size_t> & reserve = {},
+                  common_fit_report * report = nullptr);
 
 // print estimated memory to stdout
 void common_fit_print(
@@ -95,6 +109,31 @@ struct common_device_memory_data {
     size_t  compute;
 };
 
+struct common_params;
+
+struct common_moe_cache_memory {
+    std::string device;
+    uint64_t cache_bytes;
+    uint64_t prefill_bytes;
+    uint64_t host_bytes;
+    uint64_t staging_bytes;
+};
+
+// Resolve component budgets by device identity and fit the model and draft together.
+common_params_fit_status common_fit_params(common_params & params, common_fit_report * report = nullptr);
+
+struct common_fit_snapshot {
+    std::vector<ggml_backend_dev_t> devices;
+    std::vector<common_device_memory_data> memory;
+    std::vector<common_device_memory_data> extra;
+    std::vector<common_moe_cache_memory> moe_cache;
+    uint32_t n_layer = 0;
+    uint32_t n_layer_nextn = 0;
+    uint32_t n_ctx_train = 0;
+};
+
+common_fit_snapshot common_fit_measure(common_params & params);
+
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
 // Load a model + context with no_alloc and return the per-device memory breakdown.
@@ -107,4 +146,6 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level);
+                     ggml_log_level   log_level,
+                           uint32_t * hp_n_layer_nextn = nullptr,
+    std::vector<common_moe_cache_memory> * moe_cache = nullptr);

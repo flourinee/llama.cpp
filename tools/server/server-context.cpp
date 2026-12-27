@@ -1315,18 +1315,13 @@ private:
                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                 GGML_ASSERT(!params_base.fit_params_target.empty());
                 for (auto & [dev, size] : mmproj_mem) {
-                    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                        if (ggml_backend_dev_get(i) == dev) {
-                            if (i < params_base.fit_params_target.size()) {
-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                                params_base.fit_params_target[i] += size;
-                            }
-                            break;
-                        }
-                    }
+                    params_base.fit_params_reserve[dev] = size;
                 }
             } else {
                 SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
+                if (params_base.fit_policy == "balanced") {
+                    return false;
+                }
             }
         }
 
@@ -1513,6 +1508,9 @@ private:
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
+            if (params_base.speculative.draft.lookup) {
+                return false;
+            }
         }
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
@@ -1534,7 +1532,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.draft.lookup) {
                     return false;
                 }
             }
@@ -2402,6 +2400,13 @@ private:
 
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
+        for (const auto & s : llama_get_moe_cache_stats(ctx_tgt)) {
+            res->moe_cache.push_back({{"device", s.device}, {"cache_bytes", s.cache_bytes}, {"prefill_bytes", s.prefill_bytes},
+                {"host_bytes", s.host_bytes}, {"pinned_bytes", s.pinned_bytes}, {"staging_bytes", s.staging_bytes},
+                {"requests", s.requests}, {"hits", s.hits}, {"misses", s.misses}, {"miss_bytes", s.miss_bytes},
+                {"h2d_bytes", s.h2d_bytes}, {"copy_wait_us", s.copy_wait_us},
+                {"decode_miss_bytes", s.decode_miss_bytes}, {"prefill_h2d_bytes", s.prefill_h2d_bytes}});
+        }
 
         res->id      = slot.task->id;
         res->id_slot = slot.id;

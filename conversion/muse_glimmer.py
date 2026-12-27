@@ -8,7 +8,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, TextModel, gguf
+from .base import LazyTorchTensor, MmprojModel, ModelBase, TextModel, gguf
 
 
 def _unpermute_for_rope(tensor: "Tensor", n_heads: int) -> "Tensor":
@@ -51,17 +51,14 @@ class MuseGlimmerModel(TextModel):
         self.gguf_writer.add_sliding_window(hparams["sliding_window"])
         self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in hparams["layer_types"]])
 
-    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        shift = self.norm_shift(name)
-        if shift != 0.0:
-            data_torch = data_torch + shift
-
-        # Invert transformers' `_permute_for_rope` on Q/K, we keep ggml's NORM (interleaved) rope
+    def _rope_rows(self, name: str, data: Tensor) -> Tensor:
         if ".self_attn.q_proj." in name:
-            data_torch = _unpermute_for_rope(data_torch, int(self.hparams["num_attention_heads"]))
-        elif ".self_attn.k_proj." in name:
-            data_torch = _unpermute_for_rope(data_torch, int(self.hparams["num_key_value_heads"]))
+            return _unpermute_for_rope(data, int(self.hparams["num_attention_heads"]))
+        if ".self_attn.k_proj." in name:
+            return _unpermute_for_rope(data, int(self.hparams["num_key_value_heads"]))
+        return data
 
+    def _qk_norm(self, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # Synthesize QK-norm weights to absorb qk_scale_factor.
         # MuseGlimmer implementation: scaleless RMSNorm followed by qk_scale_factor..
         if bid is not None and name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
@@ -76,7 +73,65 @@ class MuseGlimmerModel(TextModel):
                 torch.ones((head_dim,), dtype=torch.float32),
             )
 
-        yield from super().modify_tensors(data_torch, name, bid)
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        shift = self.norm_shift(name)
+        if shift != 0.0:
+            data_torch = data_torch + shift
+        yield from self._qk_norm(name, bid)
+        yield from super().modify_tensors(self._rope_rows(name, data_torch), name, bid)
+
+    def _packed_norms(self, name: str):
+        bid = next((int(p) for p in name.split(".") if p.isdecimal()), None)
+        for key, tensor in self._qk_norm(name, bid):
+            self.gguf_writer.add_tensor(key, tensor.numpy())
+
+    def _repack_nvfp4(self, name, weight, scale, scale2, input_scale):
+        self._packed_norms(name)
+        super()._repack_nvfp4(name, self._rope_rows(name, weight), self._rope_rows(name, scale), scale2, input_scale)
+
+    @staticmethod
+    def _fractional(name, packed, scale, offset, preserve):
+        if not torch.isfinite(scale).all() or not torch.isfinite(offset).all() or (scale <= 0).any():
+            raise ValueError(f"Invalid fractional Q4 parameters for {name!r}")
+        codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(*scale.shape, 256)
+        if not preserve:
+            return ((codes.float() + offset.float().unsqueeze(-1)) * scale.float().unsqueeze(-1)).flatten(1)
+        minimum = scale.float() * offset.float()
+        if not torch.equal(minimum, minimum.half().float()):
+            raise ValueError(f"Cannot represent fractional Q4 offset exactly in Q4_1 for {name!r}. Use --outtype f32 for a reference export.")
+        dm = torch.stack((scale, minimum.half()), dim=-1).repeat_interleave(8, dim=1)
+        q = codes.reshape(packed.shape[0], -1, 32)
+        return torch.cat((dm.contiguous().view(torch.uint8), q[..., :16] | (q[..., 16:] << 4)), dim=-1).flatten(1)
+
+    def dequant_model(self):
+        names = [k for k in self.model_tensors if k.endswith(".weight_packed") and k.removesuffix("_packed") + "_offset" in self.model_tensors]
+        if not names:
+            return super().dequant_model()
+        for key in names:
+            name = key.removesuffix("_packed")
+            if name in self.model_tensors or name + "_scale" not in self.model_tensors:
+                raise ValueError(f"Missing scale or duplicate fractional Q4 tensor for {name!r}")
+            packed = self.model_tensors.pop(key)()
+            scale = self.model_tensors.pop(name + "_scale")()
+            offset = self.model_tensors.pop(name + "_offset")()
+            if (packed.dtype != torch.uint8 or scale.dtype != torch.float16 or offset.dtype != torch.float16 or
+                    scale.ndim != 2 or scale.shape != offset.shape or packed.shape != (scale.shape[0], scale.shape[1] * 128)):
+                raise ValueError(f"Invalid fractional Q4 layout for {name!r}")
+            preserve = self._preserve_fp8
+            args = (name, packed, scale, offset, preserve)
+            meta = torch.empty((scale.shape[0], scale.shape[1] * (160 if preserve else 256)),
+                               dtype=torch.uint8 if preserve else torch.float32, device="meta")
+            data = LazyTorchTensor(meta=meta, args=args, func=self._fractional) if self.lazy else self._fractional(*args)
+            if preserve:
+                self._packed_norms(name)
+                self.gguf_writer.add_tensor(self.map_tensor_name(name), self._rope_rows(name, data).numpy(), raw_dtype=gguf.GGMLQuantizationType.Q4_1)
+            else:
+                self.model_tensors[name] = lambda data=data: data
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if any(t.dtype == gguf.GGMLQuantizationType.Q4_1 for shard in self.gguf_writer.tensors for t in shard.values()):
+            self.ftype = gguf.LlamaFileType.MOSTLY_Q4_1
 
 
 @ModelBase.register("MuseGlimmerForConditionalGeneration")

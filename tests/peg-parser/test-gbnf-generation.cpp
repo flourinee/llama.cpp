@@ -264,7 +264,8 @@ void test_gbnf_generation(testing &t) {
 
     t.test("through grammar multiple delimiters", [](testing &t) {
         auto parser = build_peg_parser([](common_peg_parser_builder & p)  {
-            return p.through(p.eps(), { { p.literal("ab") }, { p.literal("cd") }, { p.literal("ef") } });
+            const std::initializer_list<common_peg_until_branch> branches = { { p.literal("ab") }, { p.literal("cd") }, { p.literal("ef") } };
+            return p.through(p.eps(), branches);
         });
 
         auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
@@ -359,7 +360,8 @@ void test_gbnf_generation(testing &t) {
 
     t.test("through grammar branches continue with their rest", [](testing &t) {
         auto parser = build_peg_parser([](common_peg_parser_builder & p)  {
-            return p.through(p.eps(), { { p.literal("ab"), p.literal("x") }, { p.literal("cd") } });
+            const std::initializer_list<common_peg_until_branch> branches = { { p.literal("ab"), p.literal("x") }, { p.literal("cd") } };
+            return p.through(p.eps(), branches);
         });
 
         auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
